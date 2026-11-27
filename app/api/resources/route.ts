@@ -1,3 +1,5 @@
+import { appendFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { createResource, listResourcesByStatus, readBTFile } from "./db";
 import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueStatuses, sanitizeResourceTitle, type ResourceInput } from "./resource-input";
 import { hasConfiguredShareTool } from "../remote/capabilities";
@@ -117,6 +119,17 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("Failed to save resource", error);
     return Response.json({ error: "无法保存资源，请稍后重试。" }, { status: 500 });
+  }
+
+  const passwordBookPath = process.env.PASSWORD_BOOK_PATH?.trim();
+  const passwords = [input.unzipPassword1, input.unzipPassword2, input.unzipPassword3].filter(Boolean);
+  if (passwordBookPath && passwords.length) {
+    try {
+      await appendFile(resolve(passwordBookPath), `${passwords.join("\n")}\n`, "utf8");
+    } catch (error) {
+      // The resource is already committed; password-book failures must not turn the save into an API failure.
+      console.error("Failed to append resource passwords to password book", resource.id, error);
+    }
   }
 
   let download: "skipped" | "queued" | "failed" = "skipped";
