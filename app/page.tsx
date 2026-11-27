@@ -1,0 +1,305 @@
+"use client";
+
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import DownloadDrawer from "./views/downloads/drawer";
+import { panTypes, parseResourceLink, resourceFieldLimits, sanitizeResourceTitle } from "./api/resources/resource-input";
+
+const fieldClass = "resource-field min-h-11 w-full rounded-xl border px-3 py-2 text-base font-normal";
+
+function ClearableField({ name, label, required, value, onClear, children, hint }: {
+  name: string;
+  label: string;
+  required?: boolean;
+  value: string;
+  onClear: () => void;
+  children: ReactNode;
+  hint?: ReactNode;
+}) {
+  return (
+    <div className="grid min-w-0 content-start gap-2 text-sm font-medium">
+      <label htmlFor={name}>{label}{required && "（必填）"}</label>
+      <div className="relative">
+        {children}
+        <button id={`${name}-clear`} type="button" className="resource-clear" aria-label={`清除${label}`} disabled={!value}
+          onClick={(event) => {
+            event.currentTarget.ownerDocument.getElementById(name)?.focus();
+            onClear();
+          }}>
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      {hint}
+    </div>
+  );
+}
+
+function PanTypeField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const activeOption = open && activeIndex >= 0 ? `pan-type-option-${activeIndex}` : undefined;
+
+  function close() {
+    setOpen(false);
+    setActiveIndex(-1);
+  }
+
+  function choose(type: string) {
+    onChange(type);
+    close();
+  }
+
+  return (
+    <ClearableField name="panType" label="盘类型" required value={value} onClear={() => choose("")}>
+      <input ref={inputRef} id="panType" name="panType" required value={value} maxLength={resourceFieldLimits.panType}
+        placeholder="选择或填写盘类型" autoComplete="off" className={`${fieldClass} pe-20!`}
+        role="combobox" aria-expanded={open} aria-controls="pan-type-options" aria-autocomplete="none"
+        aria-activedescendant={activeOption}
+        onClick={() => setOpen(true)} onBlur={close}
+        onChange={(event) => {
+          onChange(event.target.value);
+          setActiveIndex(-1);
+          setOpen(true);
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const direction = event.key === "ArrowDown" ? 1 : -1;
+            const current = activeIndex === -1 ? panTypes.findIndex((type) => type === value) : activeIndex;
+            const next = current === -1 && direction === -1 ? panTypes.length - 1 : current + direction;
+            setOpen(true);
+            setActiveIndex(Math.max(0, Math.min(panTypes.length - 1, next)));
+          } else if (event.key === "Escape" && open) {
+            event.preventDefault();
+            close();
+          } else if (event.key === "Enter" && open) {
+            event.preventDefault();
+            if (activeIndex >= 0) choose(panTypes[activeIndex]);
+            else close();
+          }
+        }} />
+      <button type="button" tabIndex={-1} aria-label={open ? "收起盘类型选项" : "展开盘类型选项"}
+        aria-expanded={open} aria-controls="pan-type-options"
+        className="absolute end-10 top-1 grid size-9 place-items-center rounded-lg text-(--muted) hover:enabled:bg-(--accent-soft)"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          inputRef.current?.focus();
+          if (open) close();
+          else setOpen(true);
+        }}>
+        <span aria-hidden="true" className="-mt-1 size-2 rotate-45 border-e-[1.5px] border-b-[1.5px]" />
+      </button>
+      <ul id="pan-type-options" role="listbox" aria-label="盘类型选项" hidden={!open}
+        className="absolute inset-x-0 top-full z-20 mt-1 max-h-60 overflow-y-auto overscroll-contain rounded-xl border border-(--line) bg-(--surface) p-1 shadow-lg">
+        {panTypes.map((type, index) => (
+          <li key={type} id={`pan-type-option-${index}`} role="option" aria-selected={type === value}
+            ref={open && activeIndex === index ? (option) => option?.scrollIntoView({ block: "nearest" }) : undefined}
+            className={`flex min-h-9 cursor-pointer items-center justify-between rounded-lg px-3 hover:bg-(--accent-soft) ${activeIndex === index ? "bg-(--accent-soft)" : ""}`}
+            onMouseDown={(event) => event.preventDefault()} onClick={() => choose(type)}>
+            {type}
+            {type === value && <span aria-hidden="true" className="text-(--accent)">✓</span>}
+          </li>
+        ))}
+      </ul>
+    </ClearableField>
+  );
+}
+
+const emptyDetails = {
+  unzipPassword1: "",
+  unzipPassword2: "",
+  unzipPassword3: "",
+  originLink: "",
+  AIUnzipRemark: "",
+  remark: "",
+};
+
+/** 资源录入页：解析用户粘贴的分享信息，并把表单字段提交给资源接口。 */
+export default function Home() {
+  const [title, setTitle] = useState("");
+  const [panlink, setPanlink] = useState("");
+  const [accessCode, setAccessCode] = useState("");
+  const [panType, setPanType] = useState("");
+  const [details, setDetails] = useState(emptyDetails);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [savedAlias, setSavedAlias] = useState("");
+  // 记录上次解析出的链接，仅用于判断是否需要重新自动填充，无需触发渲染。
+  const parsedLink = useRef("");
+
+  function updatePanlink(value: string) {
+    setPanlink(value);
+    // 链接被编辑后，旧链接对应的盘类型和验证码不再可靠。
+    parsedLink.current = "";
+    setPanType("");
+    setAccessCode("");
+  }
+
+  function resetFields() {
+    setTitle("");
+    updatePanlink("");
+    setDetails(emptyDetails);
+  }
+
+  function detailField(name: keyof typeof emptyDetails) {
+    return {
+      id: name,
+      name,
+      value: details[name],
+      maxLength: resourceFieldLimits[name],
+      className: fieldClass,
+    };
+  }
+
+  function updateDetail(name: keyof typeof emptyDetails, value: string) {
+    setDetails((current) => ({ ...current, [name]: value }));
+  }
+
+  /** 解析成功时回填规范化链接，返回值供粘贴事件决定是否接管默认行为。 */
+  function applyLink(value: string) {
+    const link = parseResourceLink(value);
+    if (!link) return false;
+
+    setPanlink(link.panlink);
+    // 同一条已规范化的链接再次失焦时，保留用户手动修改的盘类型或验证码。
+    if (link.panlink !== parsedLink.current || value !== link.panlink) {
+      setPanType(link.panType);
+      setAccessCode(link.accessCode);
+    }
+    parsedLink.current = link.panlink;
+    return true;
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    // 先收集字段再进入提交状态，否则禁用后的字段集不会被 FormData 收录。
+    const fields = new FormData(form);
+    const isBT = panType.trim() === "BT";
+    setSending(true);
+    setError("");
+    setSavedAlias("");
+    try {
+      const response = await fetch("/api/resources", {
+        method: "POST",
+        headers: isBT ? undefined : { "Content-Type": "application/json" },
+        body: isBT ? fields : JSON.stringify(Object.fromEntries(fields)),
+      });
+      const result = await response.json();
+      // 校验或保存失败时保留原输入，方便用户修正或重试。
+      if (!response.ok) {
+        setError(result.error ?? "无法保存资源，请稍后重试。");
+        return;
+      }
+
+      resetFields();
+      setSavedAlias(result.alias);
+    } catch {
+      setError("无法保存资源，请稍后重试。");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <main className="mx-auto w-full max-w-4xl px-5 py-8 sm:px-10 sm:py-14">
+      <header>
+        <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">添加资源</h1>
+      </header>
+
+      <form onSubmit={submit} className="resource-form mt-6">
+        <fieldset disabled={sending} className="grid min-w-0 gap-5 disabled:opacity-70">
+          {/* 输入时保留编辑中的内容，失焦或粘贴时再按 Windows 目录名规则清理。 */}
+          <ClearableField name="title" label="标题" required value={title} onClear={() => setTitle("")}
+            hint={<span id="title-hint" className="font-normal opacity-70">自动清理 Windows 目录名中的非法字符，标题过长时会截短。</span>}>
+            <input id="title" name="title" required value={title} maxLength={160} className={fieldClass}
+              aria-describedby="title-hint" placeholder="粘贴资源标题"
+              onChange={(event) => setTitle(event.target.value)}
+              onBlur={(event) => setTitle(sanitizeResourceTitle(event.target.value))}
+              onPaste={(event) => {
+                const { selectionStart, selectionEnd, value } = event.currentTarget;
+                const text = event.clipboardData.getData("text/plain");
+                event.preventDefault();
+                // 按当前选区替换文本，然后对拼接后的完整标题做清理与截断。
+                setTitle(sanitizeResourceTitle(value.slice(0, selectionStart ?? value.length) + text + value.slice(selectionEnd ?? value.length)));
+              }} />
+          </ClearableField>
+
+          <ClearableField name="panlink" label="链接" required={panType.trim() !== "BT"} value={panlink} onClear={() => {
+            setPanlink("");
+            parsedLink.current = "";
+          }}
+            hint={<span id="link-hint" className="font-normal opacity-70">支持从链接参数或分享文案中提取验证码，并按域名识别盘类型。</span>}>
+            <input id="panlink" name="panlink" required={panType.trim() !== "BT"} value={panlink} maxLength={resourceFieldLimits.panlink} className={fieldClass}
+              aria-describedby="link-hint" placeholder="粘贴网盘分享链接或磁力链接"
+              onChange={(event) => updatePanlink(event.target.value)}
+              onBlur={(event) => {
+                if (event.relatedTarget?.id !== "panlink-clear") applyLink(event.target.value);
+              }}
+              onPaste={(event) => {
+                const text = event.clipboardData.getData("text/plain");
+                // 只有在长度合规且识别成功时接管粘贴，其他情况交给原生输入框处理。
+                if (text.length <= resourceFieldLimits.panlink && applyLink(text)) event.preventDefault();
+              }} />
+          </ClearableField>
+
+          {/* 自动识别的值仍可手动修正，盘类型候选列表也允许输入自定义值。 */}
+          <div className="grid gap-5 sm:grid-cols-2">
+            <ClearableField name="accessCode" label="验证码" value={accessCode} onClear={() => setAccessCode("")}>
+              <input id="accessCode" name="accessCode" value={accessCode} maxLength={resourceFieldLimits.accessCode} className={fieldClass}
+                autoComplete="off" onChange={(event) => setAccessCode(event.target.value)} />
+            </ClearableField>
+            <PanTypeField value={panType} onChange={setPanType} />
+          </div>
+          {panType.trim() === "BT" && (
+            <div>
+              <label htmlFor="BTFile">BTFile（.torrent）</label>
+              <input id="BTFile" name="BTFile" type="file" accept=".torrent" required className={fieldClass} />
+            </div>
+          )}
+
+          {/* 三个解压密码分别提交，字段名和长度限制与资源接口契约一致。 */}
+          <div className="grid gap-5 border-t border-current/15 pt-5 sm:grid-cols-3">
+            {([1, 2, 3] as const).map((number) => {
+              const name = `unzipPassword${number}` as const;
+              return (
+                <ClearableField key={name} name={name} label={`解压密码 ${number}`} value={details[name]} onClear={() => updateDetail(name, "")}>
+                  <input {...detailField(name)} autoComplete="off" onChange={(event) => updateDetail(name, event.target.value)} />
+                </ClearableField>
+              );
+            })}
+          </div>
+
+          <ClearableField name="originLink" label="原网页链接" value={details.originLink} onClear={() => updateDetail("originLink", "")}>
+            <input {...detailField("originLink")} type="url" placeholder="https://" onChange={(event) => updateDetail("originLink", event.target.value)} />
+          </ClearableField>
+
+          <div className="grid gap-5 sm:grid-cols-2">
+            <ClearableField name="AIUnzipRemark" label="AI 解压说明" value={details.AIUnzipRemark} onClear={() => updateDetail("AIUnzipRemark", "")}>
+              <textarea {...detailField("AIUnzipRemark")} rows={4} onChange={(event) => updateDetail("AIUnzipRemark", event.target.value)} />
+            </ClearableField>
+            <ClearableField name="remark" label="备注" value={details.remark} onClear={() => updateDetail("remark", "")}>
+              <textarea {...detailField("remark")} rows={4} onChange={(event) => updateDetail("remark", event.target.value)} />
+            </ClearableField>
+          </div>
+        </fieldset>
+        <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-current/15 pt-5">
+          <button type="submit" disabled={sending} className="w-full rounded-lg bg-teal-700 px-6 py-2.5 font-medium text-white hover:bg-teal-800 disabled:opacity-70 sm:w-auto">
+            {sending ? "正在保存…" : "保存资源"}
+          </button>
+          <button type="button" disabled={sending} className="resource-reset w-full sm:w-auto" onClick={() => {
+            resetFields();
+            setError("");
+            setSavedAlias("");
+          }}>清除全部</button>
+          <DownloadDrawer />
+          <p className="w-full text-sm opacity-75">默认状态为未下载，保存后自动生成 MX 别名。</p>
+        </div>
+        {/* 错误用 alert 及时播报，保存成功用 status 提示新生成的别名。 */}
+        {error && <p role="alert" className="mt-4 text-sm text-red-700 dark:text-red-400">{error}</p>}
+        {savedAlias && <p role="status" className="mt-4 text-sm text-teal-800 dark:text-teal-300">资源已保存，别名 <strong className="font-mono">{savedAlias}</strong>。</p>}
+      </form>
+    </main>
+  );
+}

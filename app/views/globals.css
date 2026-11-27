@@ -1,0 +1,228 @@
+@import "tailwindcss";
+
+/* 统一正文、页面底色、卡片、边框及强调色，亮色作为默认主题。 */
+:root {
+  --background: #f2f5f6;
+  --foreground: #17252c;
+  --surface: #fff;
+  --muted: #53666e;
+  --line: #dce5e8;
+  --accent: #006858;
+  --accent-soft: #dff4ed;
+}
+
+/* 将运行时主题和布局注入的字体变量映射为 Tailwind 工具类。 */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+/* 跟随系统深色设置，同时让浏览器原生控件使用对应配色。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --background: #111b20;
+    --foreground: #e7eff0;
+    --surface: #19252b;
+    --muted: #a6b8bd;
+    --line: #33454d;
+    --accent: #8ee2c9;
+    --accent-soft: #233e3a;
+  }
+}
+
+/* 中文优先回退到微软雅黑，左右内边距避开横屏设备的安全区。 */
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), "Microsoft YaHei", system-ui, sans-serif;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+
+/* 为滚动条预留空间，减少页面切换滚动状态时的横向跳动。 */
+html { scrollbar-gutter: stable; }
+
+/* 录入表单的卡片外观和响应式内边距。 */
+.resource-form {
+  padding: clamp(1.125rem, 4vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: 1.375rem;
+  background: var(--surface);
+  box-shadow: 0 12px 36px rgb(17 42 51 / 5%);
+}
+
+/* 统一输入控件外观，聚焦时用强调色边框和外圈替代默认轮廓。 */
+.resource-field {
+  display: block;
+  padding-inline-end: 2.75rem;
+  border-color: var(--line);
+  background: var(--background);
+  transition: border-color 160ms, box-shadow 160ms;
+}
+
+.resource-field:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
+
+.resource-clear {
+  position: absolute;
+  inset-block-start: 0.25rem;
+  inset-inline-end: 0.25rem;
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.5rem;
+  color: var(--muted);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.resource-clear:disabled, fieldset:disabled .resource-clear { opacity: 0.35; }
+
+/* 模态抽屉打开时锁住背景滚动，任务列表在抽屉内独立滚动。 */
+html:has(.download-drawer[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* 贴底居中的抽屉。先提供 vh 回退，再用动态视口和顶部安全区限制高度。 */
+.download-drawer {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: 44rem;
+  height: 88vh;
+  height: min(88dvh, calc(100dvh - env(safe-area-inset-top) - 1rem));
+  margin-inline: auto;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 1.5rem 1.5rem 0 0;
+  background: var(--surface);
+  color: var(--foreground);
+  box-shadow: 0 -16px 64px rgb(7 22 29 / 22%);
+}
+
+.download-drawer::backdrop {
+  background: rgb(9 24 32 / 54%);
+}
+
+/* 纵向布局共享响应式边距，标题、筛选和分页栏固定在滚动区外。 */
+.queue-shell {
+  --queue-gutter: clamp(1rem, 4vw, 1.75rem);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+
+.queue-header, .queue-filter, .download-drawer-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-inline: var(--queue-gutter);
+}
+
+.queue-header { padding-block: 0.875rem 0.5rem; }
+.queue-header h2 { display: flex; align-items: center; gap: 0.625rem; font-size: 1.25rem; font-weight: 650; }
+.queue-filter { padding-block: 0.25rem 0.75rem; color: var(--muted); font-size: 0.875rem; font-weight: 500; }
+
+/* 抽屉的按钮和筛选控件共享触控尺寸、边框和过渡。 */
+.resource-reset, .queue-trigger, .queue-close, .download-drawer-footer button, .queue-select select {
+  min-height: 2.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding-inline: 0.875rem;
+  background: var(--surface);
+  color: var(--foreground);
+  transition: background-color 150ms, border-color 150ms, opacity 150ms;
+}
+
+.resource-reset, .queue-trigger { font-size: 0.875rem; font-weight: 650; }
+.resource-reset:disabled { opacity: 0.45; }
+.queue-trigger { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--accent); }
+.queue-close { width: 2.75rem; padding: 0; font-size: 1.4rem; line-height: 1; }
+.queue-icon { display: inline-grid; place-items: center; flex: none; width: 1.5rem; height: 1.5rem; color: var(--accent); }
+.queue-icon-download::before { content: "\2193"; border-bottom: 1px solid currentColor; line-height: 1; font: 600 1.125rem/1 var(--font-geist-sans), sans-serif; }
+.queue-header .queue-icon, .queue-empty .queue-icon { width: 2.5rem; height: 2.5rem; border-radius: 0.75rem; background: var(--accent-soft); }
+/* 保留原生 select 的键盘和触屏交互，用不拦截点击的伪元素绘制箭头。 */
+.queue-select { position: relative; }
+.queue-select select { appearance: none; width: 8rem; padding-right: 2.25rem; font-size: 1rem; }
+.queue-select::after { content: ""; position: absolute; top: 1.125rem; right: 1rem; width: 0.45rem; height: 0.45rem; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
+
+/* 仅在支持悬停的设备上应用悬停色，键盘焦点另设可见轮廓。 */
+@media (hover: hover) {
+  .resource-clear:enabled:hover, .resource-reset:enabled:hover, .queue-trigger:hover, .queue-close:hover, .download-drawer-footer button:enabled:hover, .queue-select select:hover { background: var(--accent-soft); }
+}
+
+.resource-clear:focus-visible, .resource-reset:focus-visible, .queue-trigger:focus-visible, .queue-close:focus-visible, .download-drawer-footer button:focus-visible, .queue-select select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* min-height: 0 允许 Flex 内容区收缩并形成独立滚动区，避免列表撑开抽屉。 */
+.download-drawer-content {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 0.75rem var(--queue-gutter);
+  background: var(--background);
+  border-block: 1px solid var(--line);
+}
+
+/* 任务标题允许长串换行，状态标签保持完整并按 data-tone 上色。 */
+.queue-list { overflow: hidden; border: 1px solid var(--line); border-radius: 0.875rem; background: var(--surface); }
+.queue-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.625rem; padding: 0.75rem clamp(0.625rem, 2.5vw, 1rem); }
+.queue-row + .queue-row { border-top: 1px solid var(--line); }
+.queue-row-copy { min-width: 0; overflow-wrap: anywhere; }
+.queue-row-copy p { font-size: 0.9375rem; font-weight: 600; }
+.queue-meta { display: flex; flex-wrap: wrap; gap: 0.25rem 0.625rem; margin-top: 0.25rem; color: var(--muted); font-size: 0.75rem; }
+.queue-status { flex: none; border-radius: 999px; padding: 0.25rem 0.625rem; background: var(--background); color: var(--muted); font-size: 0.75rem; font-weight: 600; }
+.queue-status[data-tone="active"] { background: var(--accent-soft); color: var(--accent); }
+.queue-status[data-tone="done"] { background: color-mix(in srgb, #5c8fe8 17%, var(--surface)); color: var(--foreground); }
+/* 弱化等待新请求的旧列表，并分别定义空状态和首次加载的骨架屏。 */
+.queue-results[data-stale="true"] { opacity: 0.45; }
+.queue-empty { display: grid; justify-items: center; align-content: center; gap: 0.75rem; min-height: 100%; color: var(--muted); font-size: 0.875rem; }
+.queue-skeleton { display: grid; gap: 0.5rem; }
+.queue-skeleton > span:not(.sr-only) { height: 3.5rem; border-radius: 0.75rem; background: var(--line); opacity: 0.55; }
+.queue-message { margin-bottom: 0.75rem; color: var(--muted); font-size: 0.875rem; }
+
+/* 底部分页区避开系统手势条，页码使用等宽数字以减少跳动。 */
+.download-drawer-footer {
+  padding-block: 0.625rem calc(0.625rem + env(safe-area-inset-bottom));
+  font-size: 0.8125rem;
+}
+
+.download-drawer-footer p { text-align: center; font-variant-numeric: tabular-nums; }
+.download-drawer-footer p span { display: block; min-height: 1rem; color: var(--muted); font-size: 0.75rem; }
+.download-drawer-footer button { flex: none; font-weight: 550; }
+.download-drawer-footer button:disabled { opacity: 0.45; }
+
+/* 用户未要求减少动画时才启用滑入和淡出，离散过渡让关闭动画期间保留顶层显示。 */
+@media (prefers-reduced-motion: no-preference) {
+  .download-drawer {
+    transform: translateY(100%);
+    transition: transform 200ms ease-in, display 200ms allow-discrete, overlay 200ms allow-discrete;
+  }
+
+  .download-drawer[open] { transform: translateY(0); transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1); transition-duration: 300ms; }
+  .download-drawer::backdrop { opacity: 0; transition: opacity 200ms, display 200ms allow-discrete, overlay 200ms allow-discrete; }
+  .download-drawer[open]::backdrop { opacity: 1; }
+  .queue-results { animation: queue-reveal 170ms ease-out; transition: opacity 150ms; }
+
+  /* dialog 从隐藏变为打开时没有上一帧样式，在此声明入场动画的起点。 */
+  @starting-style {
+    .download-drawer[open] { transform: translateY(100%); }
+    .download-drawer[open]::backdrop { opacity: 0; }
+  }
+
+  @keyframes queue-reveal { from { opacity: 0.5; } to { opacity: 1; } }
+}

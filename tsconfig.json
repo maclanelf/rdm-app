@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    // TypeScript 负责严格类型检查，产物由 Next.js 构建流程生成。
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    // 按打包器规则解析模块，并确保每个源码文件可独立转译。
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    // 在编辑器中启用 Next.js 框架相关的类型诊断。
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    // @/ 指向项目根目录，供源码使用统一导入路径。
+    "paths": {
+      "@/*": ["./*"]
+    }
+  },
+  // 检查项目源码，以及开发和构建时生成的路由类型（例如 LayoutProps）。
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts",
+    "**/*.mts"
+  ],
+  "exclude": ["node_modules"]
+}

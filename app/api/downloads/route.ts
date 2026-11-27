@@ -1,0 +1,51 @@
+import { enqueueDownload, listActiveDownloads, listDownloads } from "../rclone/queue";
+import { toolOverridesWebdavDeletion } from "../remote/capabilities";
+
+/** GET /api/downloads 返回当前下载任务列表及夸克工具的删除配置。 */
+export function GET(request: Request) {
+  // 任务状态会变化，禁止缓存。将配置值转成字符串放入响应头，供客户端读取。
+  const progress = new URL(request.url).searchParams.get("progress") === "active";
+  return Response.json(progress ? listActiveDownloads() : listDownloads(), {
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Quark-Tool-Delete": String(toolOverridesWebdavDeletion()),
+    },
+  });
+}
+
+/** POST /api/downloads 提交下载任务，由 rclone 队列模块负责入队。 */
+export async function POST(request: Request) {
+  // 拒绝跨站请求以及 Content-Type 缺失或不以 application/json 开头的请求，返回 403。
+  if (request.headers.get("sec-fetch-site") === "cross-site" ||
+      !request.headers.get("content-type")?.startsWith("application/json")) {
+    return Response.json({ error: "INVALID_REQUEST" }, { status: 403 });
+  }
+  // JSON 无法解析或缺少字符串 path 时返回 400。路径内容及转存目录的校验交给队列模块。
+  const body = await request.json().catch(() => null);
+  if (typeof body?.path !== "string") {
+    return Response.json({ error: "INVALID_PATH" }, { status: 400 });
+  }
+  if (body.resourceId !== undefined && (!Number.isSafeInteger(body.resourceId) || body.resourceId <= 0)) {
+    return Response.json({ error: "INVALID_RESOURCE_ID" }, { status: 400 });
+  }
+  try {
+    // 转存目录只接收字符串，删除选项仅在严格等于 true 时启用。
+    const transferDir = typeof body.transferDir === "string" ? body.transferDir : undefined;
+    // 202 表示任务已被队列接受，下载进度由列表接口提供。
+    return Response.json(enqueueDownload(body.path, body.deleteAfterDownload === true, transferDir, body.resourceId), { status: 202 });
+  } catch (error) {
+    // 将队列错误映射为 HTTP 状态。无效路径、分享或目录返回 400，队列满返回 429，删除策略限制返回 403。
+    const message = error instanceof Error ? error.message : "UNKNOWN";
+    const status = message === "INVALID_PATH" || message === "INVALID_SHARE" || message === "INVALID_TRANSFER_DIR" || message === "RESOURCE_LINK_MISMATCH" ? 400
+      : message === "RESOURCE_NOT_FOUND" ? 404
+      : message === "RESOURCE_DOWNLOAD_ACTIVE" || message === "RESOURCE_LINK_AMBIGUOUS" ? 409
+      : message === "UNSUPPORTED_PAN_TYPE" ? 422
+      : message === "QUEUE_FULL" ? 429
+      : message === "DELETE_DISABLED" || message === "WEBDAV_DELETE_OVERRIDDEN" ? 403
+      : 500;
+    // 500 响应保留两种已知配置错误码，其余异常统一为 INTERNAL_ERROR，避免暴露内部错误消息。
+    const code = status === 500 && message !== "INVALID_CONFIG" && message !== "INVALID_QUARK_CONFIG"
+      ? "INTERNAL_ERROR" : message;
+    return Response.json({ error: code }, { status });
+  }
+}

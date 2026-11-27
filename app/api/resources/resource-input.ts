@@ -1,0 +1,103 @@
+// 网盘名称与域名后缀的映射，用于生成盘类型选项并从链接推断盘类型。
+const providers = [
+  ["夸克", ["pan.quark.cn"]],
+  ["迅雷", ["pan.xunlei.com"]],
+  ["百度", ["pan.baidu.com", "yun.baidu.com"]],
+  ["115", ["115.com", "115cdn.com", "115vod.com"]],
+  ["阿里盘", ["alipan.com", "aliyundrive.com"]],
+  ["光鸭", ["gdyunpan.com", "guangya.com"]],
+  ["PikPak", ["mypikpak.com"]],
+  ["OneDrive", ["1drv.ms", "onedrive.live.com", "sharepoint.com"]],
+  ["123pan", ["123pan.com", "123pan.cn", "123684.com", "123685.com", "123912.com", "123865.com", "123957.com"]],
+] as const;
+
+export const panTypes = [...providers.map(([name]) => name), "磁力", "BT", "其他"];
+// 字段名构成创建资源时允许复制的字段清单，数值对应 JS 字符串 length 的上限。
+export const resourceFieldLimits = {
+  title: 8192,
+  panlink: 4096,
+  accessCode: 128,
+  panType: 64,
+  unzipPassword1: 512,
+  unzipPassword2: 512,
+  unzipPassword3: 512,
+  originLink: 4096,
+  AIUnzipRemark: 8000,
+  remark: 8000,
+};
+export type ResourceInput = Record<keyof typeof resourceFieldLimits, string>;
+
+// 队列筛选允许的状态与数据库约束一致。默认查看下载中的资源，每页最多 10 条。
+export const resourceStatuses = ["未下载", "下载中", "已下载"] as const;
+export type ResourceStatus = (typeof resourceStatuses)[number];
+export const resourceQueueStatuses = ["全部", ...resourceStatuses] as const;
+export type ResourceQueueStatus = (typeof resourceQueueStatuses)[number];
+export const defaultQueueStatus: ResourceStatus = "下载中";
+export const resourceQueuePageSize = 10;
+
+// 列表条目只包含展示字段，已有记录的别名可以为 null。
+export type ResourceQueueItem = {
+  hasBTFile: 0 | 1;
+  id: number;
+  title: string;
+  panType: string;
+  alias: string | null;
+  status: ResourceStatus;
+  remoteDeleted: 0 | 1;
+  createtime: string | null;
+  updatetime: string | null;
+};
+
+// page 是实际返回的页码，total 是当前状态下的总条数。
+export type ResourceQueuePage = {
+  items: ResourceQueueItem[];
+  page: number;
+  totalPages: number;
+  total: number;
+};
+
+/** 将资源标题整理为可用于 Windows 文件名的名称，调用方负责拒绝空结果。 */
+export function sanitizeResourceTitle(value: string) {
+  // 将文件名禁用字符、控制字符及孤立代理项替换为空格，再合并连续空白。
+  const clean = value
+    .replace(/[<>:"/\\|?*\p{Cc}\p{Cs}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  // 最多保留 160 个 UTF-16 代码单元，并去掉末尾点号、空白和截断留下的高代理项。
+  const name = clean.slice(0, 160).replace(/[.\s\ud800-\udbff]+$/u, "");
+  // Windows 设备保留名即使带扩展名也不能直接使用，加下划线时预留一个位置。
+  return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]) *(?:\.|$)/i.test(name)
+    ? `_${name.slice(0, 159).replace(/[.\s\ud800-\udbff]+$/u, "")}`
+    : name;
+}
+
+/** 从粘贴文本中提取首个链接，并尽可能识别盘类型和提取码。 */
+export function parseResourceLink(value: string) {
+  // 仅识别 HTTP(S)、磁力和迅雷链接，遇到空白或列出的引号、标点时结束匹配。
+  const match = /(?:https?:\/\/|magnet:\?|thunder:\/\/)[^\s<>"'，。；！？、）】]+/i.exec(value);
+  if (!match) return null;
+
+  const panlink = match[0];
+  try {
+    // URL 负责解析结构，带内嵌凭据的地址直接拒绝。用完整域名或带点边界的子域名匹配网盘。
+    const url = new URL(panlink);
+    if (url.username || url.password) return null;
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
+    const provider = providers.find(([, domains]) =>
+      domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`)),
+    );
+    // 磁力和迅雷协议直接确定类型。未知的 HTTP(S) 网盘留空，由路由要求调用方填写。
+    const panType = url.protocol === "magnet:" ? "磁力" : url.protocol === "thunder:" ? "迅雷" : provider?.[0] ?? "";
+    // 按查询参数、片段参数、链接后的带标签文本依次查找验证码，都未命中时留空。
+    const params = [url.searchParams, new URLSearchParams(url.hash.slice(1).replace(/^\?/, ""))];
+    const accessCode = params
+      .flatMap((param) => [...param])
+      .find(([key, code]) => /^(?:pwd|password|passcode|accesscode|access_code|code)$/i.test(key) && code.trim())?.[1].trim()
+      || /(?:提取码|访问码|验证码|口令)\s*[:：]?\s*([a-z\d]{1,32})(?![a-z\d])/i.exec(value.slice(match.index + match[0].length))?.[1]
+      || "";
+    return { panlink, panType, accessCode };
+  } catch {
+    // 链接解析异常统一返回 null，由调用方转换为无效链接响应。
+    return null;
+  }
+}
