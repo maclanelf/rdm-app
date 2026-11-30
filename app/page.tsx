@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import Link from "next/link";
 import DownloadDrawer from "./views/downloads/drawer";
 import { panTypes, parseResourceLink, resourceFieldLimits, sanitizeResourceTitle } from "./api/resources/resource-input";
 
@@ -204,8 +205,9 @@ export default function Home() {
 
   return (
     <main className="mx-auto w-full max-w-4xl px-5 py-8 sm:px-10 sm:py-14">
-      <header>
+      <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">添加资源</h1>
+        <Link href="/settings" className="queue-trigger">配置</Link>
       </header>
 
       <form onSubmit={submit} className="resource-form mt-6">
