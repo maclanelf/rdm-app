@@ -15,10 +15,10 @@ const nextConfig: NextConfig = {
       },
     ];
   },
-  // 通过 Tailwind 的 Turbopack 加载器处理样式入口，输出仍按 CSS 解析。
+  // 仅处理 Tailwind 入口，避免将 CSS 模块重命名为普通 CSS 而丢失类名导出。
   turbopack: {
     rules: {
-      "*.css": {
+      "globals.css": {
         loaders: ["@tailwindcss/turbopack"],
         as: "*.css",
       },

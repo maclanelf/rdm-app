@@ -61,27 +61,49 @@ export function initDatabase() {
 }
 
 /** 查询指定状态的队列摘要，仅选择列表需要的字段，避免返回链接及密码等数据。 */
-export function listResourcesByStatus(status: ResourceQueueStatus, requestedPage: number): ResourceQueuePage {
+export function listResourcesByStatus(status: ResourceQueueStatus, requestedPage: number, { panType = "", q = "" } = {}): ResourceQueuePage {
   const db = openDatabase();
   try {
     // 在同一个事务内计数并取页，保证分页元数据与结果来自同一次数据库读取。
     return db.transaction(() => {
-      const where = status === "全部" ? "" : "WHERE status = ?";
-      const args = status === "全部" ? [] : [status];
-      const { total } = db.prepare(`SELECT COUNT(*) AS total FROM resource ${where}`).get(...args) as { total: number };
+      const conditions: string[] = [];
+      const args: string[] = [];
+      if (panType) {
+        conditions.push("panType = ?");
+        args.push(panType);
+      }
+      if (q) {
+        conditions.push("(instr(lower(title), lower(?)) > 0 OR instr(lower(alias), lower(?)) > 0)");
+        args.push(q, q);
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+      const counts: ResourceQueuePage["counts"] = { 全部: 0, 未下载: 0, 下载中: 0, 已下载: 0 };
+      const groups = db.prepare(`SELECT status, COUNT(*) AS total FROM resource ${where} GROUP BY status`).all(...args) as
+        { status: ResourceQueueItem["status"]; total: number }[];
+      for (const { status, total } of groups) {
+        counts[status] = total;
+        counts.全部 += total;
+      }
+      const total = counts[status];
       // 空队列仍返回第 1 页。调用方已验证页码下限，这里只处理超出总页数的请求。
       const totalPages = Math.max(1, Math.ceil(total / resourceQueuePageSize));
       const page = Math.min(requestedPage, totalPages);
+      if (status !== "全部") {
+        conditions.push("status = ?");
+        args.push(status);
+      }
       // 按 ID 倒序展示，使用占位符绑定状态、每页条数和基于 1 起始页码计算的偏移量。
       const items = db.prepare(`
         SELECT id, title, panType, alias, status, remoteDeleted, createtime, updatetime,
-          CASE WHEN panType = 'BT' AND length(BTFile) > 0 THEN 1 ELSE 0 END AS hasBTFile
+          CASE WHEN panType = 'BT' AND length(BTFile) > 0 THEN 1 ELSE 0 END AS hasBTFile,
+          CASE WHEN panType = 'BT' THEN BTFileName END AS btFileName
         FROM resource
-        ${where}
+        ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
         ORDER BY id DESC
         LIMIT ? OFFSET ?
       `).all(...args, resourceQueuePageSize, (page - 1) * resourceQueuePageSize) as ResourceQueueItem[];
-      return { items, page, totalPages, total };
+      const types = db.prepare("SELECT DISTINCT panType FROM resource WHERE panType <> '' ORDER BY panType").all() as { panType: string }[];
+      return { items, page, totalPages, total, counts, panTypes: types.map(({ panType }) => panType) };
     })();
   } finally {
     db.close();
@@ -131,7 +153,7 @@ export function createResource(input: ResourceInput, torrent?: { bytes: Buffer; 
 }
 
 type DownloadResource = {
-  id: number; title: string | null; panType: string; panlink: string | null; accessCode: string | null;
+  id: number; title: string | null; alias: string | null; panType: string; panlink: string | null; accessCode: string | null;
 };
 
 export function resolveDownloadResource(resourceId: number | undefined, shareUrl: string | undefined, input: string) {
@@ -139,7 +161,7 @@ export function resolveDownloadResource(resourceId: number | undefined, shareUrl
   const db = openDatabase();
   try {
     if (resourceId !== undefined) {
-      const resource = db.prepare("SELECT id, title, panType, panlink, accessCode FROM resource WHERE id = ?").get(resourceId) as
+      const resource = db.prepare("SELECT id, title, alias, panType, panlink, accessCode FROM resource WHERE id = ?").get(resourceId) as
         DownloadResource | undefined;
       if (!resource) throw new Error("RESOURCE_NOT_FOUND");
       if (shareUrl && (!resource.panlink || !URL.canParse(resource.panlink) || new URL(resource.panlink).href !== shareUrl)) {
@@ -147,7 +169,7 @@ export function resolveDownloadResource(resourceId: number | undefined, shareUrl
       }
       return resource;
     }
-    const matches = db.prepare("SELECT id, title, panType, panlink, accessCode FROM resource WHERE panlink IN (?, ?) LIMIT 2")
+    const matches = db.prepare("SELECT id, title, alias, panType, panlink, accessCode FROM resource WHERE panlink IN (?, ?) LIMIT 2")
       .all(shareUrl, input) as DownloadResource[];
     if (matches.length > 1) throw new Error("RESOURCE_LINK_AMBIGUOUS");
     return matches[0];

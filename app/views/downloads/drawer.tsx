@@ -1,8 +1,32 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { resourceQueueStatuses, type ResourceQueuePage, type ResourceQueueStatus } from "../../api/resources/resource-input";
+import { panTypes, resourceQueueSearchLimit, resourceQueueStatuses, type ResourceQueuePage, type ResourceQueueStatus } from "../../api/resources/resource-input";
 import type { listActiveDownloads } from "../../api/rclone/queue";
+import styles from "./drawer.module.css";
+
+const queueDate = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+const transferNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+
+function QueueTime({ value }: { value: string | null }) {
+  if (!value) return "未记录";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "未记录" : <time dateTime={date.toISOString()}>{queueDate.format(date)}</time>;
+}
+
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return `${transferNumber.format(bytes)} ${units[unit]}`;
+}
 
 /** 管理原生模态抽屉的开关、资源状态筛选和页码，并将查询交给 ResourceQueue。 */
 export default function DownloadDrawer() {
@@ -10,7 +34,12 @@ export default function DownloadDrawer() {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ResourceQueueStatus>("全部");
+  const [panType, setPanType] = useState("");
+  const [search, setSearch] = useState("");
+  const [savedPanTypes, setSavedPanTypes] = useState<string[]>([]);
   const [page, setPage] = useState(1);
+  const typeOptions = [...new Set([...panTypes, ...savedPanTypes])];
+  const q = search.trim();
 
   useEffect(() => {
     // 支持直接访问锚点和后续锚点变化。已打开时保留用户当前筛选和页码。
@@ -18,6 +47,8 @@ export default function DownloadDrawer() {
       if (window.location.hash === "#download-queue" && !dialogRef.current?.open) {
         dialogRef.current?.showModal();
         setStatus("全部");
+        setPanType("");
+        setSearch("");
         setPage(1);
         setOpen(true);
       }
@@ -35,6 +66,8 @@ export default function DownloadDrawer() {
           // 手动打开与锚点打开采用相同的默认筛选和起始页。
           dialogRef.current?.showModal();
           setStatus("全部");
+          setPanType("");
+          setSearch("");
           setPage(1);
           setOpen(true);
         }}>
@@ -65,21 +98,38 @@ export default function DownloadDrawer() {
             <button type="button" aria-label="关闭下载队列" onClick={() => dialogRef.current?.close()}
               className="queue-close"><span aria-hidden="true">×</span></button>
           </header>
-          <label className="queue-filter">
-            下载状态
-            <span className="queue-select">
+          <div className={styles.filters} role="group" aria-label="下载队列筛选">
+            <label>
+              <span>下载状态</span>
               <select value={status} onChange={(event) => {
-                // 新筛选的页数可能较少，从第一页重新请求。
                 setStatus(event.target.value as ResourceQueueStatus);
                 setPage(1);
               }}>
                 {resourceQueueStatuses.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
-            </span>
-          </label>
+            </label>
+            <label>
+              <span>盘类型</span>
+              <select value={panType} onChange={(event) => {
+                setPanType(event.target.value);
+                setPage(1);
+              }}>
+                <option value="">全部盘类型</option>
+                {typeOptions.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <label className={styles.search}>
+              <span>搜索</span>
+              <input type="search" placeholder="输入标题或别名" maxLength={resourceQueueSearchLimit}
+                value={search} onChange={(event) => {
+                  setSearch(event.target.value);
+                  setPage(1);
+                }} />
+            </label>
+          </div>
           {open && (status === "下载中"
-            ? <div className="download-drawer-content"><ActiveDownloads /></div>
-            : <ResourceQueue status={status} page={page} onPageChange={setPage} />)}
+            ? <div className="download-drawer-content"><ActiveDownloads panType={panType} q={q} /></div>
+            : <ResourceQueue status={status} panType={panType} q={q} page={page} onPageChange={setPage} onTypesLoaded={setSavedPanTypes} />)}
         </div>
       </dialog>
     </>
@@ -87,14 +137,19 @@ export default function DownloadDrawer() {
 }
 
 /** 展示资源 API 的分页状态。Rclone 进程内任务由下载接口单独提供。 */
-function ResourceQueue({ status, page, onPageChange }: {
+function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }: {
   status: ResourceQueueStatus;
+  panType: string;
+  q: string;
   page: number;
   onPageChange: (page: number) => void;
+  onTypesLoaded: (types: string[]) => void;
 }) {
-  // 用状态与页码组成查询标识。成功结果和失败标记各自关联请求，避免把旧响应当成当前页。
-  const query = new URLSearchParams({ status, page: String(page) }).toString();
-  const [result, setResult] = useState<{ query: string; status: ResourceQueueStatus; data: ResourceQueuePage } | null>(null);
+  const params = new URLSearchParams({ status, page: String(page) });
+  if (panType) params.set("panType", panType);
+  if (q) params.set("q", q);
+  const query = params.toString();
+  const [result, setResult] = useState<{ query: string; status: ResourceQueueStatus; filtered: boolean; data: ResourceQueuePage } | null>(null);
   const [failedQuery, setFailedQuery] = useState<string | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const data = result?.data;
@@ -112,8 +167,9 @@ function ResourceQueue({ status, page, onPageChange }: {
         if (!response.ok) throw new Error();
         const data: ResourceQueuePage = await response.json();
         if (!controller.signal.aborted) {
-          setResult({ query, status, data });
+          setResult({ query, status, filtered: Boolean(panType || q), data });
           setFailedQuery(null);
+          onTypesLoaded(data.panTypes);
         }
       } catch {
         // 主动取消不更新界面。
@@ -121,9 +177,10 @@ function ResourceQueue({ status, page, onPageChange }: {
       }
     }
 
-    void refresh();
-    return () => controller.abort();
-  }, [query, status]);
+    const timer = q ? setTimeout(refresh, 250) : undefined;
+    if (!q) void refresh();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query, panType, q, status, onTypesLoaded]);
 
   const displayedQuery = result?.query;
   useEffect(() => {
@@ -134,6 +191,11 @@ function ResourceQueue({ status, page, onPageChange }: {
   return (
     <>
       <div ref={contentRef} className="download-drawer-content" aria-busy={pending}>
+        {data && <dl aria-label="资源状态统计" className={`${styles.summary} queue-results`} inert={!current} data-stale={!current}>
+          {resourceQueueStatuses.map((value) => <div key={value} data-selected={value === status}>
+            <dt>{value}</dt><dd>{data.counts[value]}</dd>
+          </div>)}
+        </dl>}
         {/* 尚无成功结果时显示骨架。切换查询时保留旧结果并标记过期，同时从辅助技术中隐藏。 */}
         {failed && <p role="status" className="queue-message">无法读取下载队列，请切换筛选或重新打开后再试。</p>}
         {!data && pending && (
@@ -145,26 +207,29 @@ function ResourceQueue({ status, page, onPageChange }: {
         {result && data && (data.items.length === 0 ? (
           <div key={result.query} className="queue-empty queue-results" data-stale={!current} aria-hidden={!current}>
             <span aria-hidden="true" className="queue-icon queue-icon-download" />
-            <p>{result.status === "全部" ? "暂无资源记录" : `暂无${result.status}的任务`}</p>
+            <p>{result.filtered ? "没有符合筛选条件的资源。" : result.status === "全部" ? "暂无资源记录" : `暂无${result.status}的任务`}</p>
           </div>
         ) : (
-          // 任务行展示资源标题、网盘类型、可选别名和资源状态，状态样式由 data-tone 选择。
-          <ul key={result.query} aria-label={`${result.status}的任务`} aria-hidden={!current} data-stale={!current} className="queue-results queue-list">
+          <ul key={result.query} aria-label={`${result.status}的任务`} inert={!current} data-stale={!current} className="queue-results queue-list">
             {data.items.map((item) => (
-              <li key={item.id} className="queue-row">
-                <div className="queue-row-copy">
-                  <p>{item.title}</p>
-                  <div className="queue-meta"><span>{item.panType}</span>{item.alias && <code>{item.alias}</code>}</div>
-                  {current && item.panType === "BT" && (item.hasBTFile
-                    ? <a href={`/api/resources?btFile=${item.id}`} download className="underline">下载 BT 文件</a>
-                    : <span>未保存 BT 文件</span>)}
+              <li key={item.id} className={styles.row}>
+                <div className={styles.heading}>
+                  <p className={styles.title}>{item.title}</p>
+                  <span className="queue-status" data-tone={item.status === "下载中" ? "active" : item.status === "已下载" ? "done" : "idle"}>{item.status}</span>
                 </div>
-                <span className="queue-status" data-tone={item.status === "下载中" ? "active" : item.status === "已下载" ? "done" : "idle"}>{item.status}</span>
-                {item.status === "已下载" && (
-                  <span className="queue-status" data-tone={item.remoteDeleted ? "done" : "idle"}>
-                    {item.remoteDeleted ? "远端已删除" : "未确认远端删除"}
-                  </span>
-                )}
+                <dl className={styles.facts}>
+                  <div><dt>资源编号</dt><dd>#{item.id}</dd></div>
+                  <div><dt>盘类型</dt><dd><span className="queue-status">{item.panType}</span></dd></div>
+                  <div><dt>别名</dt><dd>{item.alias ? <code>{item.alias}</code> : "未分配"}</dd></div>
+                  {item.status === "已下载" && <div><dt>远端清理</dt><dd>
+                    <span className="queue-status" data-tone={item.remoteDeleted ? "done" : "idle"}>{item.remoteDeleted ? "已删除" : "未确认删除"}</span>
+                  </dd></div>}
+                  <div><dt>创建时间</dt><dd><QueueTime value={item.createtime} /></dd></div>
+                  <div><dt>更新时间</dt><dd><QueueTime value={item.updatetime} /></dd></div>
+                </dl>
+                {item.panType === "BT" && <p className={styles.secondary}>{item.hasBTFile
+                  ? <a href={`/api/resources?btFile=${item.id}`} download className="underline">下载 BT 文件{item.btFileName && `：${item.btFileName}`}</a>
+                  : "未保存 BT 文件"}</p>}
               </li>
             ))}
           </ul>
@@ -183,7 +248,7 @@ function ResourceQueue({ status, page, onPageChange }: {
   );
 }
 
-function ActiveDownloads() {
+function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
   const [jobs, setJobs] = useState<ReturnType<typeof listActiveDownloads> | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -211,24 +276,43 @@ function ActiveDownloads() {
     return () => { controller.abort(); clearTimeout(timer); };
   }, []);
 
-  if (failed) return <p role="status" className="queue-message">无法读取实时下载进度，正在重试。</p>;
-  if (!jobs?.length) return (
-    <p role="status" className="queue-message">{jobs ? "暂无下载中的任务" : "正在读取下载任务…"}</p>
-  );
+  if (!jobs) return <p role="status" className="queue-message">{failed ? "无法读取实时下载队列，正在重试。" : "正在读取下载任务…"}</p>;
+  const keyword = q.toLowerCase();
+  const matches = jobs.filter((job) => (!panType || job.panType === panType) &&
+    (!keyword || (job.title || job.path).toLowerCase().includes(keyword) || job.alias?.toLowerCase().includes(keyword)));
 
   return (
-    <ul aria-label="实时下载任务" className="queue-list">
-      {jobs.map((job) => (
-        <li key={job.id} className="queue-row">
-          <div className="queue-row-copy">
-            <p title={job.path}>{job.path}</p>
-            {job.percent !== null && <progress className="w-full" max={100} value={job.percent} aria-label={`${job.path} 下载进度`} />}
-          </div>
-          <span className="queue-status" data-tone="active">
-            {job.phase === "transfer" ? "转存中" : job.percent === null ? "下载中" : `${job.percent}%`}
-          </span>
-        </li>
-      ))}
-    </ul>
+    <>
+      {failed && <p role="status" className="queue-message">实时更新暂时失败，显示上次结果，正在重试。</p>}
+      {!failed && matches.length === 0 && <p role="status" className="queue-message">{panType || q ? "没有符合筛选条件的执行中任务。" : "暂无执行中的任务。"}</p>}
+      {matches.length > 0 && <p className="queue-message">执行中：{matches.length} 项</p>}
+      {matches.length > 0 && <ul aria-label="实时下载任务" className="queue-list">
+        {matches.map((job) => {
+          const transferring = job.phase === "transfer";
+          const cleaning = job.deletion === "pending" && job.percent === 100;
+          const stage = transferring ? "转存中" : cleaning ? "核验并清理远端" : "下载中";
+          const name = job.title || job.path;
+          return <li key={job.id} className={styles.row}>
+            <div className={styles.heading}>
+              <p className={styles.title}>{name}</p>
+              <span className="queue-status" data-tone="active">{stage}</span>
+            </div>
+            {job.title && job.title !== job.path && <p className={styles.secondary}>远端路径：{job.path}</p>}
+            {(job.panType || job.alias) && <dl className={styles.facts}>
+              {job.panType && <div><dt>盘类型</dt><dd><span className="queue-status">{job.panType}</span></dd></div>}
+              {job.alias && <div><dt>别名</dt><dd><code>{job.alias}</code></dd></div>}
+            </dl>}
+            {!transferring && <>
+              {job.percent !== null && <progress className={styles.progress} max={100} value={job.percent} aria-label={`${name} 下载进度`} />}
+              <dl className={styles.facts}>
+                <div><dt>进度</dt><dd>{job.percent === null ? "未知" : `${job.percent}%`}</dd></div>
+                <div><dt>已传输</dt><dd>{formatBytes(job.bytes)}{job.totalBytes !== undefined && ` / ${formatBytes(job.totalBytes)}`}</dd></div>
+                <div><dt>速度</dt><dd>{cleaning ? "已停止传输" : `${formatBytes(job.speed)}/s`}</dd></div>
+              </dl>
+            </>}
+          </li>;
+        })}
+      </ul>}
+    </>
   );
 }

@@ -18,6 +18,7 @@ export type Download = {
   percent: number | null;
   bytes: number;
   speed: number;
+  totalBytes?: number;
   // 仅计划清理时初始化为 pending。清理失败可与下载成功同时出现。
   deletion?: "pending" | "deleted" | "failed";
   // 分享先转存再下载，这两个阶段都占用 downloading 并发槽。
@@ -26,7 +27,10 @@ export type Download = {
   error?: "TRANSFER_DIR_NOT_EMPTY" | "TRANSFER_WEBDAV_PREFLIGHT_FAILED" | BaiduToolError["code"];
 };
 
-type JobOptions = { transfer?: ShareTransfer; deleteRemote?: RemoteDeletion; resourceId?: number; title?: string | null };
+type JobOptions = {
+  transfer?: ShareTransfer; deleteRemote?: RemoteDeletion; resourceId?: number;
+  title?: string | null; alias?: string | null; panType?: string;
+};
 
 // 同一进程内复用队列，进程退出后记录丢失。执行选项单独按任务对象保存，避免随列表返回分享链接等参数。
 const state = globalThis as typeof globalThis & {
@@ -48,7 +52,11 @@ function downloadSummary({ id, path, status, deletion, phase, transferDir, error
 
 export function listActiveDownloads() {
   return jobs.filter((job) => job.status === "downloading").slice(-downloadConcurrency).reverse()
-    .map(({ id, path, phase, percent, bytes, speed }) => ({ id, path, phase, percent, bytes, speed }));
+    .map((job) => {
+      const { id, path, phase, percent, bytes, speed, totalBytes, deletion } = job;
+      const { title, alias, panType } = jobOptions.get(job) ?? {};
+      return { id, title, alias, panType, path, phase, percent, bytes, speed, totalBytes, deletion };
+    });
 }
 
 export function enqueueDownload(input: string, deleteAfterDownload = false, transferDir?: string, requestedResourceId?: number) {
@@ -99,7 +107,7 @@ export function enqueueDownload(input: string, deleteAfterDownload = false, tran
     job.phase = "transfer";
     job.transferDir = transfer.directory;
   }
-  jobOptions.set(job, { transfer, deleteRemote, resourceId, title: resource?.title });
+  jobOptions.set(job, { transfer, deleteRemote, resourceId, title: resource?.title, alias: resource?.alias, panType });
   jobs.push(job);
   // 调度同步标记已启动的任务，调用方拿到的任务状态可能已经是 downloading。
   pump();
@@ -204,6 +212,7 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
   const { stdout } = await run(exe, ["lsjson", "--stat", source], { ...options, timeout: 30_000 });
   const stat = JSON.parse(stdout);
   if (stat?.IsDir !== Boolean(transfer)) throw new Error("Unexpected WebDAV item type");
+  if (!stat.IsDir && Number.isFinite(stat.Size) && stat.Size >= 0) job.totalBytes = stat.Size;
 
   const root = resolve(process.env.RCLONE_DOWNLOAD_DIR?.trim() || "downloads");
   const filename = job.path.split("/").at(-1)!;
@@ -242,6 +251,7 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
         job.speed = stats.speed ?? 0;
         // 优先使用源大小，缺失时使用统计总量。复制期间最多显示 99%，避免提前报满。
         const size = stat.Size > 0 ? stat.Size : stats.totalBytes;
+        if (Number.isFinite(size) && size > 0) job.totalBytes = size;
         job.percent = size > 0 ? Math.min(99, Math.floor(job.bytes / size * 100)) : null;
       } catch {
         // 跳过无法解析的日志行，复制结果以子进程退出状态为准。
@@ -259,6 +269,7 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
     const { count, bytes } = JSON.parse(stdout);
     if (!(count > 0)) throw new Error("No files were downloaded from the transfer directory");
     job.bytes = bytes;
+    job.totalBytes = bytes;
   } else if (stat.Size >= 0) {
     job.bytes = stat.Size;
   }

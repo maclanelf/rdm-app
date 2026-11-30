@@ -34,10 +34,12 @@ export const resourceQueueStatuses = ["全部", ...resourceStatuses] as const;
 export type ResourceQueueStatus = (typeof resourceQueueStatuses)[number];
 export const defaultQueueStatus: ResourceStatus = "下载中";
 export const resourceQueuePageSize = 10;
+export const resourceQueueSearchLimit = 160;
 
 // 列表条目只包含展示字段，已有记录的别名可以为 null。
 export type ResourceQueueItem = {
   hasBTFile: 0 | 1;
+  btFileName: string | null;
   id: number;
   title: string;
   panType: string;
@@ -48,12 +50,14 @@ export type ResourceQueueItem = {
   updatetime: string | null;
 };
 
-// page 是实际返回的页码，total 是当前状态下的总条数。
+// total 和 counts 均应用盘类型与关键字筛选；total 还应用当前状态。
 export type ResourceQueuePage = {
   items: ResourceQueueItem[];
   page: number;
   totalPages: number;
   total: number;
+  counts: Record<ResourceQueueStatus, number>;
+  panTypes: string[];
 };
 
 /** 将资源标题整理为可用于 Windows 文件名的名称，调用方负责拒绝空结果。 */

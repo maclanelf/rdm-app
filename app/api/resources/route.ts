@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createResource, listResourcesByStatus, readBTFile } from "./db";
-import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueStatuses, sanitizeResourceTitle, type ResourceInput } from "./resource-input";
+import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, type ResourceInput } from "./resource-input";
 import { hasConfiguredShareTool } from "../remote/capabilities";
 import { enqueueDownload } from "../rclone/queue";
 
@@ -39,10 +39,15 @@ export function GET(request: Request) {
   if (!/^[1-9]\d*$/.test(pageParam) || !Number.isSafeInteger(page)) {
     return Response.json({ error: "无效的页码。" }, { status: 400 });
   }
+  const panType = params.get("panType")?.trim() ?? "";
+  const q = params.get("q")?.trim() ?? "";
+  if (panType.length > resourceFieldLimits.panType || q.length > resourceQueueSearchLimit) {
+    return Response.json({ error: "筛选条件超过长度限制。" }, { status: 400 });
+  }
 
   try {
     // 数据库会将超出范围的页码收敛到最后一页，响应禁用缓存以便轮询时读取当前队列。
-    return Response.json(listResourcesByStatus(status, page), { headers: { "Cache-Control": "no-store" } });
+    return Response.json(listResourcesByStatus(status, page, { panType, q }), { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     // 查询异常保留在服务端日志，客户端只收到通用的 500 错误。
     console.error("Failed to load resource queue", error);
