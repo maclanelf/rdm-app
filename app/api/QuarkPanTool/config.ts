@@ -26,7 +26,10 @@ export function quarkToolDeletes() {
 export function runQuarkPanTool(exePath: string, args: string[]) {
   const operation = (state.rdmQuarkToolTail ?? Promise.resolve()).then(async () => {
     // 参数直接传给可执行文件，Windows 下隐藏子进程窗口，单次最多等待 15 分钟。
-    await run(exePath, args, { cwd: dirname(exePath), windowsHide: true, timeout: 15 * 60_000 });
+    await run(exePath, args, {
+      cwd: dirname(exePath), windowsHide: true, timeout: 15 * 60_000,
+      env: { ...process.env, BAIDU_PCS_GO_BDUSS: undefined, BAIDU_PCS_GO_STOKEN: undefined },
+    });
   });
   // 调用方仍收到本次的失败，队尾则吸收异常，避免后续操作被一起跳过。
   state.rdmQuarkToolTail = operation.catch(() => {});

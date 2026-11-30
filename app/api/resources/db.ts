@@ -130,14 +130,16 @@ export function createResource(input: ResourceInput, torrent?: { bytes: Buffer; 
   }
 }
 
-type DownloadResource = { id: number; title: string | null; panType: string; panlink: string | null };
+type DownloadResource = {
+  id: number; title: string | null; panType: string; panlink: string | null; accessCode: string | null;
+};
 
 export function resolveDownloadResource(resourceId: number | undefined, shareUrl: string | undefined, input: string) {
   if (resourceId === undefined && shareUrl === undefined) return undefined;
   const db = openDatabase();
   try {
     if (resourceId !== undefined) {
-      const resource = db.prepare("SELECT id, title, panType, panlink FROM resource WHERE id = ?").get(resourceId) as
+      const resource = db.prepare("SELECT id, title, panType, panlink, accessCode FROM resource WHERE id = ?").get(resourceId) as
         DownloadResource | undefined;
       if (!resource) throw new Error("RESOURCE_NOT_FOUND");
       if (shareUrl && (!resource.panlink || !URL.canParse(resource.panlink) || new URL(resource.panlink).href !== shareUrl)) {
@@ -145,7 +147,7 @@ export function resolveDownloadResource(resourceId: number | undefined, shareUrl
       }
       return resource;
     }
-    const matches = db.prepare("SELECT id, title, panType, panlink FROM resource WHERE panlink IN (?, ?) LIMIT 2")
+    const matches = db.prepare("SELECT id, title, panType, panlink, accessCode FROM resource WHERE panlink IN (?, ?) LIMIT 2")
       .all(shareUrl, input) as DownloadResource[];
     if (matches.length > 1) throw new Error("RESOURCE_LINK_AMBIGUOUS");
     return matches[0];

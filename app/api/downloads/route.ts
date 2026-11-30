@@ -1,7 +1,8 @@
 import { enqueueDownload, listActiveDownloads, listDownloads } from "../rclone/queue";
 import { toolOverridesWebdavDeletion } from "../remote/capabilities";
+import { baiduToolDeletes } from "../BaiduPCSGo/config";
 
-/** GET /api/downloads 返回当前下载任务列表及夸克工具的删除配置。 */
+/** GET /api/downloads 返回当前下载任务列表及网盘工具的删除配置。 */
 export function GET(request: Request) {
   // 任务状态会变化，禁止缓存。将配置值转成字符串放入响应头，供客户端读取。
   const progress = new URL(request.url).searchParams.get("progress") === "active";
@@ -9,6 +10,7 @@ export function GET(request: Request) {
     headers: {
       "Cache-Control": "no-store",
       "X-Quark-Tool-Delete": String(toolOverridesWebdavDeletion()),
+      "X-Baidu-Tool-Delete": String(baiduToolDeletes()),
     },
   });
 }
@@ -43,8 +45,8 @@ export async function POST(request: Request) {
       : message === "QUEUE_FULL" ? 429
       : message === "DELETE_DISABLED" || message === "WEBDAV_DELETE_OVERRIDDEN" ? 403
       : 500;
-    // 500 响应保留两种已知配置错误码，其余异常统一为 INTERNAL_ERROR，避免暴露内部错误消息。
-    const code = status === 500 && message !== "INVALID_CONFIG" && message !== "INVALID_QUARK_CONFIG"
+    // 500 响应保留已知配置错误码，其余异常统一为 INTERNAL_ERROR，避免暴露内部错误消息。
+    const code = status === 500 && !["INVALID_CONFIG", "INVALID_QUARK_CONFIG", "INVALID_BAIDU_CONFIG"].includes(message)
       ? "INTERNAL_ERROR" : message;
     return Response.json({ error: code }, { status });
   }

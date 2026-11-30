@@ -4,6 +4,7 @@ import { mkdir, stat as statLocal } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { BaiduToolError } from "../BaiduPCSGo/config";
 import { getShareTool, isWebdavPath, prepareRemoteDeletion, type RemoteDeletion, type ShareTransfer } from "../remote/capabilities";
 import { resolveDownloadResource, updateResourceDownload } from "../resources/db";
 import { parseResourceLink } from "../resources/resource-input";
@@ -22,7 +23,7 @@ export type Download = {
   // 分享先转存再下载，这两个阶段都占用 downloading 并发槽。
   phase?: "transfer" | "download";
   transferDir?: string;
-  error?: "TRANSFER_DIR_NOT_EMPTY";
+  error?: "TRANSFER_DIR_NOT_EMPTY" | "TRANSFER_WEBDAV_PREFLIGHT_FAILED" | BaiduToolError["code"];
 };
 
 type JobOptions = { transfer?: ShareTransfer; deleteRemote?: RemoteDeletion; resourceId?: number; title?: string | null };
@@ -65,10 +66,10 @@ export function enqueueDownload(input: string, deleteAfterDownload = false, tran
   const tool = panType ? getShareTool(panType) : undefined;
   if ((resource || shareUrl) && !tool) throw new Error("UNSUPPORTED_PAN_TYPE");
   if (resource && !shareUrl && !tool?.isConfigured()) throw new Error("UNSUPPORTED_PAN_TYPE");
-  const transfer = shareUrl ? tool?.prepare(relativePath, transferDir) : undefined;
+  const transfer = shareUrl ? tool?.prepare(relativePath, transferDir, resource?.accessCode ?? undefined) : undefined;
   if (!transfer && !isWebdavPath(relativePath)) throw new Error("INVALID_PATH");
   const path = transfer?.webdavPath ?? relativePath;
-  const deleteRemote = prepareRemoteDeletion(transfer, deleteAfterDownload);
+  const deleteRemote = prepareRemoteDeletion(transfer, deleteAfterDownload, path);
 
   // 入队前确认 WebDAV 配置使用 HTTP 或 HTTPS，且 URL 本身不携带凭据。
   let url: URL;
@@ -109,12 +110,12 @@ export function enqueueDownload(input: string, deleteAfterDownload = false, tran
 function pump() {
   let active = jobs.filter((job) => job.status === "downloading").length;
   const activeDirs = jobs.flatMap((job) =>
-    job.status === "downloading" && job.transferDir ? [job.transferDir.toLowerCase()] : []);
+    job.status === "downloading" && job.transferDir ? [job.path.toLowerCase()] : []);
   for (const job of jobs) {
     if (active >= downloadConcurrency) break;
     if (job.status !== "queued") continue;
     // 忽略目录大小写，并按斜杠边界检测同目录和祖先、子孙目录冲突。
-    const dir = job.transferDir?.toLowerCase();
+    const dir = job.transferDir ? job.path.toLowerCase() : undefined;
     if (dir && activeDirs.some((activeDir) =>
       dir === activeDir || dir.startsWith(`${activeDir}/`) || activeDir.startsWith(`${dir}/`))) continue;
     active++;
@@ -125,8 +126,10 @@ function pump() {
     void download(job, options).then(() => {
       job.status = "done";
       job.percent = 100;
-    }, () => {
+    }, (error: unknown) => {
       job.status = "failed";
+      if (error instanceof BaiduToolError) job.error = error.code;
+      if (job.error) console.warn("Download task failed", { id: job.id, phase: job.phase, code: job.error });
       delete job.deletion;
     }).finally(() => {
       job.speed = 0;
@@ -150,17 +153,24 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
   const exe = process.env.RCLONE_EXE_PATH?.trim() ||
     resolve("tools", "rclone", "rclone-v1.76.0-windows-amd64", "rclone.exe");
   const source = `rdmwebdav:${job.path}`;
-  // 从传给子进程的环境剥离原始密码，通过标准输入转换为 Rclone 所需的密码表示。
+  // 通过标准输入转换 WebDAV 密码；不向 rclone 传递原始密码或百度登录凭据。
   const { WEBDAV_PASSWORD: password, ...childEnv } = process.env;
+  delete childEnv.BAIDU_PCS_GO_BDUSS;
+  delete childEnv.BAIDU_PCS_GO_STOKEN;
   let obscuredPassword: string | undefined;
   if (password) {
-    if (/[\r\n]/.test(password)) throw new Error("WebDAV password must be single-line");
-    const conversion = run(exe, ["obscure", "-"], {
-      env: childEnv, windowsHide: true, timeout: 10_000,
-    });
-    conversion.child.stdin?.on("error", () => {});
-    conversion.child.stdin?.end(`${password}\n`, "utf8");
-    obscuredPassword = (await conversion).stdout.trim();
+    try {
+      if (/[\r\n]/.test(password)) throw new Error("WebDAV password must be single-line");
+      const conversion = run(exe, ["obscure", "-"], {
+        env: childEnv, windowsHide: true, timeout: 10_000,
+      });
+      conversion.child.stdin?.on("error", () => {});
+      conversion.child.stdin?.end(`${password}\n`, "utf8");
+      obscuredPassword = (await conversion).stdout.trim();
+    } catch (error) {
+      if (transfer) job.error = "TRANSFER_WEBDAV_PREFLIGHT_FAILED";
+      throw error;
+    }
   }
   const options = {
     windowsHide: true,
@@ -177,7 +187,10 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
     // 转存前检查目标目录，防止复用时混入旧数据。仅目录不存在可按空目录处理。
     const existing = await run(exe, ["lsf", "--max-depth", "1", source], { ...options, timeout: 30_000 })
       .catch((error) => {
-        if (error.code !== 3) throw error; // Rclone 退出码 3 表示目录不存在。
+        if (error.code !== 3) { // Rclone 退出码 3 表示目录不存在。
+          job.error = "TRANSFER_WEBDAV_PREFLIGHT_FAILED";
+          throw new Error(job.error);
+        }
         return { stdout: "" };
       });
     if (existing.stdout.length > 0) {
@@ -265,8 +278,12 @@ async function download(job: Download, { transfer, deleteRemote, title }: JobOpt
       }
       await deleteRemote(source, (args, timeout) => run(exe, args, { ...options, timeout }));
       job.deletion = "deleted";
-    } catch {
+    } catch (error) {
       job.deletion = "failed";
+      if (error instanceof BaiduToolError) {
+        job.error = error.code;
+        console.warn("Baidu cleanup failed", { id: job.id, code: error.code });
+      }
     }
   }
 }

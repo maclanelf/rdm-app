@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  allowedDevOrigins: ["192.168.101.102"],
   // 启用缓存组件及部分预取，让框架按路由可预取的内容提前加载。
   cacheComponents: true,
   partialPrefetching: true,
