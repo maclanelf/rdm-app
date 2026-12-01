@@ -3,7 +3,7 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import DownloadDrawer from "./views/downloads/drawer";
-import { panTypes, parseResourceLink, resourceFieldLimits, sanitizeResourceTitle } from "./api/resources/resource-input";
+import { panTypes, parseResourceLink, resourceFieldLimits, sanitizeResourceTitle, withShareAccessCode } from "./api/resources/resource-input";
 
 const fieldClass = "resource-field min-h-11 w-full rounded-xl border px-3 py-2 text-base font-normal";
 
@@ -131,15 +131,19 @@ export default function Home() {
 
   function updatePanlink(value: string) {
     setPanlink(value);
-    // 链接被编辑后，旧链接对应的盘类型和验证码不再可靠。
-    parsedLink.current = "";
-    setPanType("");
-    setAccessCode("");
+    setPanType((current) => current === "BT" ? current : parseResourceLink(value)?.panType ?? "");
+    if (parsedLink.current) {
+      parsedLink.current = "";
+      setAccessCode("");
+    }
   }
 
   function resetFields() {
     setTitle("");
-    updatePanlink("");
+    setPanlink("");
+    setPanType("");
+    setAccessCode("");
+    parsedLink.current = "";
     setDetails(emptyDetails);
   }
 
@@ -165,8 +169,8 @@ export default function Home() {
     setPanlink(link.panlink);
     // 同一条已规范化的链接再次失焦时，保留用户手动修改的盘类型或验证码。
     if (link.panlink !== parsedLink.current || value !== link.panlink) {
-      setPanType(link.panType);
-      setAccessCode(link.accessCode);
+      setPanType((current) => current === "BT" ? current : link.panType);
+      if (link.accessCode || parsedLink.current) setAccessCode(link.accessCode);
     }
     parsedLink.current = link.panlink;
     return true;
@@ -177,6 +181,15 @@ export default function Home() {
     const form = event.currentTarget;
     // 先收集字段再进入提交状态，否则禁用后的字段集不会被 FormData 收录。
     const fields = new FormData(form);
+    const link = parseResourceLink(panlink);
+    if (link) {
+      fields.set("panType", panType.trim() || link.panType);
+      if (link.panType === "百度" || link.panType === "夸克") {
+        const code = accessCode.trim() || link.accessCode;
+        fields.set("panlink", withShareAccessCode(link.panlink, code));
+        fields.set("accessCode", code);
+      }
+    }
     const isBT = panType.trim() === "BT";
     setSending(true);
     setError("");
@@ -229,8 +242,13 @@ export default function Home() {
           </ClearableField>
 
           <ClearableField name="panlink" label="链接" required={panType.trim() !== "BT"} value={panlink} onClear={() => {
-            setPanlink("");
-            parsedLink.current = "";
+            if (panType.trim() === "BT") {
+              setPanlink("");
+              parsedLink.current = "";
+            } else {
+              updatePanlink("");
+              setAccessCode("");
+            }
           }}
             hint={<span id="link-hint" className="font-normal opacity-70">支持从链接参数或分享文案中提取验证码，并按域名识别盘类型。</span>}>
             <input id="panlink" name="panlink" required={panType.trim() !== "BT"} value={panlink} maxLength={resourceFieldLimits.panlink} className={fieldClass}
@@ -248,7 +266,8 @@ export default function Home() {
 
           {/* 自动识别的值仍可手动修正，盘类型候选列表也允许输入自定义值。 */}
           <div className="grid gap-5 sm:grid-cols-2">
-            <ClearableField name="accessCode" label="验证码" value={accessCode} onClear={() => setAccessCode("")}>
+            <ClearableField name="accessCode" label="验证码" value={accessCode} onClear={() => setAccessCode("")}
+              hint={panType === "百度" || panType === "夸克" ? "链接未带提取码时，可在此填写；提交时会自动补到链接。" : undefined}>
               <input id="accessCode" name="accessCode" value={accessCode} maxLength={resourceFieldLimits.accessCode} className={fieldClass}
                 autoComplete="off" onChange={(event) => setAccessCode(event.target.value)} />
             </ClearableField>

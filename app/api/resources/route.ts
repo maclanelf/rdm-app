@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createResource, listResourcesByStatus, readBTFile } from "./db";
-import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, type ResourceInput } from "./resource-input";
+import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, withShareAccessCode, type ResourceInput } from "./resource-input";
 import { hasConfiguredShareTool } from "../remote/capabilities";
 import { enqueueDownload } from "../rclone/queue";
 
@@ -94,10 +94,14 @@ export async function POST(request: Request) {
   input.panlink = link?.panlink ?? "";
   input.panType ||= link?.panType ?? "";
   if (!input.panType) return Response.json({ error: "请选择或填写盘类型。" }, { status: 400 });
-  // 仅在未提供验证码或显式传 null 时使用解析结果。空字符串会保留，自动提取的值也要检查长度。
-  if (values.accessCode == null) input.accessCode = link?.accessCode ?? "";
+  // 百度和夸克链接已携带的提取码也用于兼容提交了空验证码的客户端。
+  if (values.accessCode == null || ((link?.panType === "百度" || link?.panType === "夸克") && !input.accessCode)) input.accessCode = link?.accessCode ?? "";
   if (input.accessCode.length > resourceFieldLimits.accessCode) {
     return Response.json({ error: "验证码超过长度限制。" }, { status: 400 });
+  }
+  input.panlink = withShareAccessCode(input.panlink, input.accessCode);
+  if (input.panlink.length > resourceFieldLimits.panlink) {
+    return Response.json({ error: "资源链接超过长度限制。" }, { status: 400 });
   }
 
   // 原网页链接可留空。填写时必须是无内嵌用户名或密码的 HTTP(S) URL。

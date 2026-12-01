@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import Database from "libsql";
-import { resourceQueuePageSize, type ResourceInput, type ResourceQueueItem, type ResourceQueuePage, type ResourceQueueStatus } from "./resource-input";
+import { baiduShareFeature, quarkShareFeature, resourceQueuePageSize, type ResourceInput, type ResourceQueueItem, type ResourceQueuePage, type ResourceQueueStatus } from "./resource-input";
 
 const chinaNow = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '+8 hours') || '+08:00'";
 const remoteDeletedColumn = "remoteDeleted INTEGER NOT NULL DEFAULT 0 CHECK (remoteDeleted IN (0, 1))";
@@ -156,7 +156,19 @@ type DownloadResource = {
   id: number; title: string | null; alias: string | null; panType: string; panlink: string | null; accessCode: string | null;
 };
 
-export function resolveDownloadResource(resourceId: number | undefined, shareUrl: string | undefined, input: string) {
+function matchesShareLink(saved: string | null, submitted: string) {
+  if (!saved || !URL.canParse(saved)) return false;
+  const savedUrl = new URL(saved);
+  if (savedUrl.href === submitted) return true;
+  const url = new URL(submitted);
+  // 旧记录可能分开保存提取码；仅比较同一网盘的分享 ID。
+  return [baiduShareFeature, quarkShareFeature].some((getFeature) => {
+    const feature = getFeature(savedUrl);
+    return feature !== "" && feature === getFeature(url);
+  });
+}
+
+export function resolveDownloadResource(resourceId: number | undefined, shareUrl: string | undefined, input: string, transferDir?: string) {
   if (resourceId === undefined && shareUrl === undefined) return undefined;
   const db = openDatabase();
   try {
@@ -164,10 +176,16 @@ export function resolveDownloadResource(resourceId: number | undefined, shareUrl
       const resource = db.prepare("SELECT id, title, alias, panType, panlink, accessCode FROM resource WHERE id = ?").get(resourceId) as
         DownloadResource | undefined;
       if (!resource) throw new Error("RESOURCE_NOT_FOUND");
-      if (shareUrl && (!resource.panlink || !URL.canParse(resource.panlink) || new URL(resource.panlink).href !== shareUrl)) {
+      if (shareUrl && !matchesShareLink(resource.panlink, shareUrl)) {
         throw new Error("RESOURCE_LINK_MISMATCH");
       }
       return resource;
+    }
+    const alias = /^\/(?:dev\/)?(MX\d{1,32})$/.exec(transferDir?.trim() ?? "")?.[1];
+    if (shareUrl && alias) {
+      const resource = db.prepare("SELECT id, title, alias, panType, panlink, accessCode FROM resource WHERE alias = ?").get(alias) as
+        DownloadResource | undefined;
+      if (resource && matchesShareLink(resource.panlink, shareUrl)) return resource;
     }
     const matches = db.prepare("SELECT id, title, alias, panType, panlink, accessCode FROM resource WHERE panlink IN (?, ?) LIMIT 2")
       .all(shareUrl, input) as DownloadResource[];

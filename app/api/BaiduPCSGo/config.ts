@@ -88,6 +88,33 @@ function directoryId(lines: string[], directory: string) {
 
 export const baiduTransferDirectory = /^\/dev\/MX\d{1,32}$/;
 
+function confirmTransfer(lines: string[]) {
+  const failure = lines.flatMap((line) => /^分享链接转存到网盘失败\s*[:：]\s*(.*)$/.exec(line)?.[1] ?? [])[0];
+  if (failure === "提取码错误") throw new BaiduToolError("BAIDU_SHARE_CODE_REJECTED");
+  if (failure === "页面不存在" || failure === "分享链接已失效") throw new BaiduToolError("BAIDU_SHARE_UNAVAILABLE");
+  if (failure?.includes("网盘STOKEN")) {
+    state.rdmBaiduToolLoggedIn = false;
+    throw new BaiduToolError("BAIDU_SHARE_STOKEN_OR_PAGE_ERROR");
+  }
+  if (failure === "已触发验证, 请稍后再试") throw new BaiduToolError("BAIDU_SHARE_VERIFICATION_REQUIRED");
+  if (failure && /^转存文件数\d+超过当前用户上限/.test(failure)) throw new BaiduToolError("BAIDU_SHARE_FILE_LIMIT");
+  if (failure === "文件重复" || (failure && /^当前目录下已有.+同名文件\/文件夹$/.test(failure))) {
+    throw new BaiduToolError("BAIDU_SHARE_FILE_CONFLICT");
+  }
+  if (failure === "提交分享项查询请求时发生错误") throw new BaiduToolError("BAIDU_SHARE_QUERY_FAILED");
+  if (failure === "网络错误" || failure === "访问分享页失败") throw new BaiduToolError("BAIDU_SHARE_REQUEST_FAILED");
+  if (failure === "获取分享项元数据错误") throw new BaiduToolError("BAIDU_SHARE_METADATA_FAILED");
+  if (failure === "返回json解析错误") throw new BaiduToolError("BAIDU_SHARE_RESPONSE_INVALID");
+  if (failure === "链接格式非法" || failure === "链接地址或提取码非法") throw new BaiduToolError("BAIDU_SHARE_ARGUMENT_REJECTED");
+  // Only surface known messages and bounded numeric errno values, never raw output.
+  const errno = /^未知错误[,，]\s*错误(?:代)?码\s*(-?\d{1,9})$/.exec(failure ?? "")?.[1];
+  if (errno) throw new BaiduToolError(`BAIDU_SHARE_ERRNO_${errno}`);
+  if (failure !== undefined) throw new BaiduToolError("BAIDU_SHARE_TRANSFER_REJECTED");
+  if (!lines.some((line) => /^分享链接转存到网盘成功[,，]\s*保存了.+到当前目录$/.test(line))) {
+    throw new BaiduToolError("BAIDU_TRANSFER_NOT_CONFIRMED");
+  }
+}
+
 export function transferBaiduShare(config: Config, directory: string, shareUrl: string, password: string) {
   return serialize(async () => {
     if (!baiduTransferDirectory.test(directory)) throw new Error("INVALID_TRANSFER_DIR");
@@ -104,18 +131,7 @@ export function transferBaiduShare(config: Config, directory: string, shareUrl: 
     if (!changed.includes(`改变工作目录: ${directory}`) || !(await execute(config, ["pwd"])).includes(directory)) {
       throw new BaiduToolError("BAIDU_TRANSFER_DIR_NOT_SELECTED");
     }
-    const transferred = await execute(config, ["transfer", shareUrl, password]);
-    if (!transferred.some((line) => /^分享链接转存到网盘成功, 保存了.+到当前目录$/.test(line))) {
-      if (transferred.includes("分享链接转存到网盘失败: 提取码错误")) throw new BaiduToolError("BAIDU_SHARE_CODE_REJECTED");
-      if (transferred.some((line) => /^分享链接转存到网盘失败: (页面不存在|分享链接已失效)$/.test(line))) {
-        throw new BaiduToolError("BAIDU_SHARE_UNAVAILABLE");
-      }
-      if (transferred.includes("分享链接转存到网盘失败: 请确认登录参数中已经包含了网盘STOKEN")) {
-        state.rdmBaiduToolLoggedIn = false;
-        throw new BaiduToolError("BAIDU_SHARE_STOKEN_OR_PAGE_ERROR");
-      }
-      throw new BaiduToolError("BAIDU_TRANSFER_NOT_CONFIRMED");
-    }
+    confirmTransfer(await execute(config, ["transfer", shareUrl, password]));
     if (!baiduToolDeletes()) return undefined;
     // Metadata failure blocks cleanup, not the download of an already successful transfer.
     const metadata = await execute(config, ["meta", directory]).catch(() => []);

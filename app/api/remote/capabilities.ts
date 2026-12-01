@@ -1,6 +1,6 @@
 import { getQuarkPanToolConfig, quarkToolDeletes, runQuarkPanTool } from "../QuarkPanTool/config";
 import { baiduAlias, baiduToolDeletes, baiduTransferDirectory, deleteBaiduDirectory, getBaiduToolConfig, transferBaiduShare } from "../BaiduPCSGo/config";
-import { parseResourceLink } from "../resources/resource-input";
+import { baiduShareFeature, isBaiduAccessCode, parseResourceLink, quarkShareFeature, withShareAccessCode } from "../resources/resource-input";
 
 export type ShareTransfer = {
   directory: string;
@@ -47,15 +47,14 @@ export function getShareTool(panType: string) {
   return shareTools.get(panType);
 }
 
-function prepareQuarkTransfer(input: string, transferDir?: string): ShareTransfer {
+function prepareQuarkTransfer(input: string, transferDir?: string, accessCode?: string): ShareTransfer {
   let share: URL;
   try {
     share = new URL(input);
   } catch {
     throw new Error("INVALID_SHARE");
   }
-  if (input.length > 2048 || share.origin !== "https://pan.quark.cn" ||
-      share.username || share.password || !/^\/s\/[a-z\d_-]+\/?$/i.test(share.pathname)) {
+  if (input.length > 2048 || !quarkShareFeature(share)) {
     throw new Error("INVALID_SHARE");
   }
 
@@ -66,7 +65,9 @@ function prepareQuarkTransfer(input: string, transferDir?: string): ShareTransfe
   const { exePath, alias } = getQuarkPanToolConfig();
   if (!isWebdavPath(alias) || alias.includes("/")) throw new Error("INVALID_QUARK_CONFIG");
 
-  const shareUrl = share.href;
+  const password = share.searchParams.get("pwd")?.trim() || accessCode?.trim() || parseResourceLink(input)?.accessCode || "";
+  const shareUrl = withShareAccessCode(share.href, password);
+  if (shareUrl.length > 2048) throw new Error("INVALID_SHARE");
   return {
     directory,
     webdavPath: `${alias}${directory}`,
@@ -82,14 +83,11 @@ export function toolOverridesWebdavDeletion() {
 
 function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: string): ShareTransfer {
   const share = URL.canParse(input) ? new URL(input) : null;
-  if (input.length > 2048 || !share || !["https:", "http:"].includes(share.protocol) ||
-      !["pan.baidu.com", "yun.baidu.com"].includes(share.host) || share.username || share.password) {
-    throw new Error("INVALID_SHARE");
-  }
-  const feature = /^\/s\/(1[a-z\d_-]{1,22})\/?$/i.exec(share.pathname)?.[1] ??
-    (share.pathname === "/share/init" ? `1${share.searchParams.get("surl") ?? ""}` : "");
-  const password = accessCode?.trim() || share.searchParams.get("pwd")?.trim() || parseResourceLink(input)?.accessCode || "";
-  if (!/^1[a-z\d_-]{1,22}$/i.test(feature) || !/^[a-z\d]{4}$/i.test(password)) throw new Error("INVALID_SHARE");
+  if (input.length > 2048 || !share) throw new Error("INVALID_SHARE");
+  const feature = baiduShareFeature(share);
+  const password = share.searchParams.get("pwd")?.trim() || accessCode?.trim() || parseResourceLink(input)?.accessCode || "";
+  if (!feature || !isBaiduAccessCode(password)) throw new Error("INVALID_SHARE");
+  const shareUrl = withShareAccessCode(`https://pan.baidu.com/s/${feature}`, password);
 
   const target = transferDir?.trim() ?? "";
   const directory = target.startsWith("/MX") ? `/dev${target}` : target;
@@ -102,7 +100,7 @@ function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: 
     directory,
     webdavPath: `${config.alias}${directory}`,
     transferShare: async () => {
-      transferredId = await transferBaiduShare(config, directory, `https://pan.baidu.com/s/${feature}`, password);
+      transferredId = await transferBaiduShare(config, directory, shareUrl, password);
     },
     deleteRemote: () => deleteBaiduDirectory(config, directory, transferredId),
     overridesWebdavDeletion: baiduToolDeletes,

@@ -248,6 +248,24 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
   );
 }
 
+const transferErrorMessages: Record<string, string> = {
+  BAIDU_SHARE_CODE_REJECTED: "百度网盘拒绝了提取码。",
+  BAIDU_SHARE_UNAVAILABLE: "百度分享不存在或已失效。",
+  BAIDU_SHARE_STOKEN_OR_PAGE_ERROR: "无法读取百度分享页，请检查 STOKEN 和 BaiduPCS-Go 版本。",
+  BAIDU_SHARE_VERIFICATION_REQUIRED: "百度要求额外验证，请在网页端确认。",
+  BAIDU_SHARE_FILE_LIMIT: "分享中的文件数超过账号单次转存上限。",
+  BAIDU_SHARE_FILE_CONFLICT: "目标目录已有重复文件。",
+  BAIDU_SHARE_QUERY_FAILED: "查询百度分享内容失败。",
+  BAIDU_SHARE_REQUEST_FAILED: "请求百度网盘失败。",
+  BAIDU_SHARE_METADATA_FAILED: "百度未返回转存所需的分享元数据。",
+  BAIDU_SHARE_RESPONSE_INVALID: "百度返回了工具无法解析的响应。",
+  BAIDU_SHARE_ARGUMENT_REJECTED: "BaiduPCS-Go 拒绝了链接或提取码格式。",
+  BAIDU_SHARE_TRANSFER_REJECTED: "BaiduPCS-Go 报告转存失败，但未返回可识别的原因。",
+  BAIDU_TRANSFER_NOT_CONFIRMED: "BaiduPCS-Go 未确认转存成功。",
+  TRANSFER_WEBDAV_PREFLIGHT_FAILED: "转存前的 WebDAV 检查失败，尚未调用网盘工具。",
+  TRANSFER_DIR_NOT_EMPTY: "目标目录已有文件，未开始转存。",
+};
+
 function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
   const [jobs, setJobs] = useState<ReturnType<typeof listActiveDownloads> | null>(null);
   const [failed, setFailed] = useState(false);
@@ -259,7 +277,7 @@ function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
     async function refresh(controller: AbortController) {
       if (controller.signal.aborted || document.visibilityState !== "visible") return;
       try {
-        const response = await fetch("/api/downloads?progress=active", { signal: controller.signal, cache: "no-store" });
+        const response = await fetch("/api/downloads?progress=active&includeFailures=true", { signal: controller.signal, cache: "no-store" });
         if (!response.ok) throw new Error();
         const jobs: ReturnType<typeof listActiveDownloads> = await response.json();
         if (!controller.signal.aborted) {
@@ -301,23 +319,28 @@ function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
   const keyword = q.toLowerCase();
   const matches = jobs.filter((job) => (!panType || job.panType === panType) &&
     (!keyword || (job.title || job.path).toLowerCase().includes(keyword) || job.alias?.toLowerCase().includes(keyword)));
+  const activeCount = matches.filter((job) => job.status !== "failed").length;
 
   return (
     <>
       {failed && <p role="status" className="queue-message">实时更新暂时失败，显示上次结果，正在重试。</p>}
       {!failed && matches.length === 0 && <p role="status" className="queue-message">{panType || q ? "没有符合筛选条件的执行中任务。" : "暂无执行中的任务。"}</p>}
-      {matches.length > 0 && <p className="queue-message">执行中：{matches.length} 项</p>}
-      {matches.length > 0 && <ul aria-label="实时下载任务" className="queue-list">
+      {matches.length > 0 && <p className="queue-message">执行中：{activeCount} 项{matches.length > activeCount && `，最近转存失败：${matches.length - activeCount} 项`}</p>}
+      {matches.length > 0 && <ul aria-label="实时下载任务及近期转存失败" className="queue-list">
         {matches.map((job) => {
+          const transferFailed = job.status === "failed";
           const transferring = job.phase === "transfer";
           const cleaning = job.deletion === "pending" && job.percent === 100;
-          const stage = transferring ? "转存中" : cleaning ? "核验并清理远端" : "下载中";
+          const stage = transferFailed ? "转存失败" : transferring ? "转存中" : cleaning ? "核验并清理远端" : "下载中";
           const name = job.title || job.path;
           return <li key={job.id} className={styles.row}>
             <div className={styles.heading}>
               <p className={styles.title}>{name}</p>
-              <span className="queue-status" data-tone="active">{stage}</span>
+              <span className="queue-status" data-tone={transferFailed ? "idle" : "active"}>{stage}</span>
             </div>
+            {transferFailed && <p className={styles.secondary}>
+              {(job.error && transferErrorMessages[job.error]) || "转存未完成。"}{job.error && <> <code>{job.error}</code></>}
+            </p>}
             {job.title && job.title !== job.path && <p className={styles.secondary}>远端路径：{job.path}</p>}
             {(job.panType || job.alias) && <dl className={styles.facts}>
               {job.panType && <div><dt>盘类型</dt><dd><span className="queue-status">{job.panType}</span></dd></div>}

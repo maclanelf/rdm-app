@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { BaiduToolError } from "../BaiduPCSGo/config";
 import { getShareTool, isWebdavPath, prepareRemoteDeletion, type RemoteDeletion, type ShareTransfer } from "../remote/capabilities";
 import { resolveDownloadResource, updateResourceDownload } from "../resources/db";
-import { parseResourceLink } from "../resources/resource-input";
+import { parseResourceLink, withShareProtocol } from "../resources/resource-input";
 
 /** 下载接口公开的任务状态。任务状态、执行阶段和远端清理结果分别记录。 */
 export type Download = {
@@ -50,31 +50,35 @@ function downloadSummary({ id, path, status, deletion, phase, transferDir, error
   return { id, path, status, deletion, phase, transferDir, error };
 }
 
-export function listActiveDownloads() {
-  return jobs.filter((job) => job.status === "downloading").slice(-downloadConcurrency).reverse()
+export function listActiveDownloads(includeFailures = false) {
+  const active = jobs.filter((job) => job.status === "downloading").slice(-downloadConcurrency).reverse();
+  const failed = includeFailures ? jobs.filter((job) => job.status === "failed" && job.phase === "transfer").slice(-5).reverse() : [];
+  return [...active, ...failed]
     .map((job) => {
-      const { id, path, phase, percent, bytes, speed, totalBytes, deletion } = job;
+      const { id, path, phase, percent, bytes, speed, totalBytes, deletion, status, error } = job;
       const { title, alias, panType } = jobOptions.get(job) ?? {};
-      return { id, title, alias, panType, path, phase, percent, bytes, speed, totalBytes, deletion };
+      return { id, title, alias, panType, path, phase, percent, bytes, speed, totalBytes, deletion, status, error };
     });
 }
 
-export function enqueueDownload(input: string, deleteAfterDownload = false, transferDir?: string, requestedResourceId?: number) {
+export function enqueueDownload(input: string, deleteAfterDownload = false, transferDir?: string, requestedResourceId?: number, accessCode?: string) {
   const id = randomUUID();
   const normalizedInput = input.trim();
-  const relativePath = normalizedInput.replace(/^\//, "");
+  const relativePath = withShareProtocol(normalizedInput).replace(/^\//, "");
   let shareUrl: string | undefined;
   if (/^(?:[a-z][a-z\d+.-]*:\/\/|magnet:\?)/i.test(relativePath)) {
     if (!URL.canParse(relativePath)) throw new Error("INVALID_SHARE");
     shareUrl = new URL(relativePath).href;
   }
-  const resource = resolveDownloadResource(requestedResourceId, shareUrl, normalizedInput);
+  const resource = resolveDownloadResource(requestedResourceId, shareUrl, normalizedInput, transferDir);
   // An unbound share can still use the provider inferred from its URL.
   const panType = resource?.panType ?? (shareUrl ? parseResourceLink(shareUrl)?.panType : undefined);
   const tool = panType ? getShareTool(panType) : undefined;
   if ((resource || shareUrl) && !tool) throw new Error("UNSUPPORTED_PAN_TYPE");
   if (resource && !shareUrl && !tool?.isConfigured()) throw new Error("UNSUPPORTED_PAN_TYPE");
-  const transfer = shareUrl ? tool?.prepare(relativePath, transferDir, resource?.accessCode ?? undefined) : undefined;
+  const savedCode = resource?.accessCode?.trim() || parseResourceLink(resource?.panlink ?? "")?.accessCode;
+  const directory = transferDir?.trim() || (resource?.alias ? `/${resource.alias}` : undefined);
+  const transfer = shareUrl ? tool?.prepare(relativePath, directory, accessCode?.trim() || savedCode) : undefined;
   if (!transfer && !isWebdavPath(relativePath)) throw new Error("INVALID_PATH");
   const path = transfer?.webdavPath ?? relativePath;
   const deleteRemote = prepareRemoteDeletion(transfer, deleteAfterDownload, path);
@@ -141,7 +145,13 @@ function pump() {
       delete job.deletion;
     }).finally(() => {
       job.speed = 0;
-      jobOptions.delete(job);
+      // Keep display metadata for transfer failures, but release the share URL and callbacks.
+      if (job.status === "failed" && job.phase === "transfer") {
+        const { title, alias, panType } = options;
+        jobOptions.set(job, { title, alias, panType });
+      } else {
+        jobOptions.delete(job);
+      }
       if (options.resourceId !== undefined) {
         try {
           const done = job.status === "done";

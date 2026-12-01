@@ -1,12 +1,14 @@
 import { enqueueDownload, listActiveDownloads, listDownloads } from "../rclone/queue";
 import { toolOverridesWebdavDeletion } from "../remote/capabilities";
 import { baiduToolDeletes } from "../BaiduPCSGo/config";
+import { resourceFieldLimits } from "../resources/resource-input";
 
 /** GET /api/downloads 返回当前下载任务列表及网盘工具的删除配置。 */
 export function GET(request: Request) {
   // 任务状态会变化，禁止缓存。将配置值转成字符串放入响应头，供客户端读取。
-  const progress = new URL(request.url).searchParams.get("progress") === "active";
-  return Response.json(progress ? listActiveDownloads() : listDownloads(), {
+  const { searchParams } = new URL(request.url);
+  const progress = searchParams.get("progress") === "active";
+  return Response.json(progress ? listActiveDownloads(searchParams.get("includeFailures") === "true") : listDownloads(), {
     headers: {
       "Cache-Control": "no-store",
       "X-Quark-Tool-Delete": String(toolOverridesWebdavDeletion()),
@@ -30,11 +32,14 @@ export async function POST(request: Request) {
   if (body.resourceId !== undefined && (!Number.isSafeInteger(body.resourceId) || body.resourceId <= 0)) {
     return Response.json({ error: "INVALID_RESOURCE_ID" }, { status: 400 });
   }
+  if (body.accessCode !== undefined && (typeof body.accessCode !== "string" || body.accessCode.length > resourceFieldLimits.accessCode)) {
+    return Response.json({ error: "INVALID_SHARE" }, { status: 400 });
+  }
   try {
     // 转存目录只接收字符串，删除选项仅在严格等于 true 时启用。
     const transferDir = typeof body.transferDir === "string" ? body.transferDir : undefined;
     // 202 表示任务已被队列接受，下载进度由列表接口提供。
-    return Response.json(enqueueDownload(body.path, body.deleteAfterDownload === true, transferDir, body.resourceId), { status: 202 });
+    return Response.json(enqueueDownload(body.path, body.deleteAfterDownload === true, transferDir, body.resourceId, body.accessCode), { status: 202 });
   } catch (error) {
     // 将队列错误映射为 HTTP 状态。无效路径、分享或目录返回 400，队列满返回 429，删除策略限制返回 403。
     const message = error instanceof Error ? error.message : "UNKNOWN";

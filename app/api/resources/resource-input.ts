@@ -27,6 +27,39 @@ export const resourceFieldLimits = {
 };
 export type ResourceInput = Record<keyof typeof resourceFieldLimits, string>;
 
+export function baiduShareFeature(url: URL) {
+  if (!["https:", "http:"].includes(url.protocol) ||
+      !["pan.baidu.com", "yun.baidu.com"].includes(url.host) || url.username || url.password) return "";
+
+  const feature = /^\/s\/(1[a-z\d_-]{1,22})\/?$/i.exec(url.pathname)?.[1] ??
+    (url.pathname === "/share/init" ? `1${url.searchParams.get("surl") ?? ""}` : "");
+  return /^1[a-z\d_-]{1,22}$/i.test(feature) ? feature : "";
+}
+
+export function isBaiduAccessCode(code: string) {
+  return /^[a-z\d]{4}$/i.test(code);
+}
+
+export function quarkShareFeature(url: URL) {
+  if (url.origin !== "https://pan.quark.cn" || url.username || url.password) return "";
+  return /^\/s\/([a-z\d_-]+)\/?$/i.exec(url.pathname)?.[1] ?? "";
+}
+
+export function withShareProtocol(link: string) {
+  return /^(?:(?:pan|yun)\.baidu\.com|pan\.quark\.cn)\//i.test(link) ? `https://${link}` : link;
+}
+
+/** 为支持转存的分享补上单独提供的提取码，不改动其他链接。 */
+export function withShareAccessCode(link: string, accessCode: string) {
+  const code = accessCode.trim();
+  if (!code || !URL.canParse(link)) return link;
+  const url = new URL(link);
+  if (!(quarkShareFeature(url) || (baiduShareFeature(url) && isBaiduAccessCode(code)))) return link;
+  if (url.searchParams.getAll("pwd").length === 1 && url.searchParams.get("pwd") === code) return link;
+  url.searchParams.set("pwd", code);
+  return url.href;
+}
+
 // 队列筛选允许的状态与数据库约束一致。默认查看下载中的资源，每页最多 10 条。
 export const resourceStatuses = ["未下载", "下载中", "已下载"] as const;
 export type ResourceStatus = (typeof resourceStatuses)[number];
@@ -77,11 +110,11 @@ export function sanitizeResourceTitle(value: string) {
 
 /** 从粘贴文本中提取首个链接，并尽可能识别盘类型和提取码。 */
 export function parseResourceLink(value: string) {
-  // 仅识别 HTTP(S)、磁力和迅雷链接，遇到空白或列出的引号、标点时结束匹配。
-  const match = /(?:https?:\/\/|magnet:\?|thunder:\/\/)[^\s<>"'，。；！？、）】]+/i.exec(value);
+  // 百度和夸克分享域名也可省略协议。
+  const match = /(?:https?:\/\/|magnet:\?|thunder:\/\/|(?<![\w./@-])(?:(?:pan|yun)\.baidu\.com|pan\.quark\.cn)(?=\/))[^\s<>"'，。；！？、）】]+/i.exec(value);
   if (!match) return null;
 
-  const panlink = match[0];
+  const panlink = withShareProtocol(match[0]);
   try {
     // URL 负责解析结构，带内嵌凭据的地址直接拒绝。用完整域名或带点边界的子域名匹配网盘。
     const url = new URL(panlink);
@@ -94,7 +127,7 @@ export function parseResourceLink(value: string) {
     const panType = url.protocol === "magnet:" ? "磁力" : url.protocol === "thunder:" ? "迅雷" : provider?.[0] ?? "";
     // 按查询参数、片段参数、链接后的带标签文本依次查找验证码，都未命中时留空。
     const params = [url.searchParams, new URLSearchParams(url.hash.slice(1).replace(/^\?/, ""))];
-    const accessCode = params
+    const accessCode = ((panType === "百度" || panType === "夸克") && url.searchParams.get("pwd")?.trim()) || params
       .flatMap((param) => [...param])
       .find(([key, code]) => /^(?:pwd|password|passcode|accesscode|access_code|code)$/i.test(key) && code.trim())?.[1].trim()
       || /(?:提取码|访问码|验证码|口令)\s*[:：]?\s*([a-z\d]{1,32})(?![a-z\d])/i.exec(value.slice(match.index + match[0].length))?.[1]
