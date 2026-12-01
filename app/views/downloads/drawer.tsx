@@ -253,10 +253,11 @@ function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let polling: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    async function refresh() {
+    async function refresh(controller: AbortController) {
+      if (controller.signal.aborted || document.visibilityState !== "visible") return;
       try {
         const response = await fetch("/api/downloads?progress=active", { signal: controller.signal, cache: "no-store" });
         if (!response.ok) throw new Error();
@@ -268,12 +269,32 @@ function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
       } catch {
         if (!controller.signal.aborted) setFailed(true);
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 2000);
+        if (!controller.signal.aborted && document.visibilityState === "visible") {
+          timer = setTimeout(() => void refresh(controller), 2000);
+        }
       }
     }
 
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
+    function stopPolling() {
+      polling?.abort();
+      polling = undefined;
+      clearTimeout(timer);
+    }
+
+    function syncVisibility() {
+      if (document.visibilityState !== "visible") stopPolling();
+      else if (!polling) {
+        polling = new AbortController();
+        void refresh(polling);
+      }
+    }
+
+    document.addEventListener("visibilitychange", syncVisibility);
+    syncVisibility();
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      stopPolling();
+    };
   }, []);
 
   if (!jobs) return <p role="status" className="queue-message">{failed ? "无法读取实时下载队列，正在重试。" : "正在读取下载任务…"}</p>;
