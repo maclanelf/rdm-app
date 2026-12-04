@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -16,6 +17,10 @@ export function baiduAlias() {
 
 export function baiduToolDeletes() {
   return process.env.BAIDU_PCS_GO_DELETE?.trim() === "true";
+}
+
+export function baiduNativeDownloadEnabled() {
+  return process.env.BAIDU_PCS_GO_NATIVE_DOWNLOAD?.trim() === "true";
 }
 
 export function getBaiduToolConfig() {
@@ -115,78 +120,196 @@ function confirmTransfer(lines: string[]) {
   }
 }
 
-export function transferBaiduShare(config: Config, directory: string, shareUrl: string, password: string) {
+export function transferBaiduShare(config: Config, directory: string, shareUrl: string, password: string,
+  onDirectoryCreated?: (id: string) => void) {
   return serialize(async () => {
     if (!baiduTransferDirectory.test(directory)) throw new Error("INVALID_TRANSFER_DIR");
     await ensureLoggedIn(config);
     if (!directoryId(await execute(config, ["meta", "/dev"]), "/dev")) {
-      const parent = await execute(config, ["mkdir", "/dev"]);
-      if (!parent.includes("创建目录成功: /dev")) throw new BaiduToolError("BAIDU_PARENT_DIR_NOT_CONFIRMED");
+      // mkdir can report that /dev already exists if the first metadata read was stale.
+      await execute(config, ["mkdir", "/dev"]).catch((error: unknown) => {
+        if (!(error instanceof BaiduToolError) || error.code !== "BAIDU_MKDIR_EXEC_FAILED") throw error;
+      });
+      let parentReady = false;
+      for (const wait of [0, 500, 1500]) {
+        if (wait) await delay(wait);
+        if (directoryId(await execute(config, ["meta", "/dev"]), "/dev")) {
+          parentReady = true;
+          break;
+        }
+      }
+      if (!parentReady) throw new BaiduToolError("BAIDU_PARENT_DIR_NOT_CONFIRMED");
     }
     const created = await execute(config, ["mkdir", directory]);
     if (!created.includes(`创建目录成功: ${directory}`)) throw new BaiduToolError("BAIDU_TRANSFER_DIR_NOT_CREATED");
 
-    // The upstream CLI persists its cloud working directory between invocations.
-    const changed = await execute(config, ["cd", directory]);
-    if (!changed.includes(`改变工作目录: ${directory}`) || !(await execute(config, ["pwd"])).includes(directory)) {
-      throw new BaiduToolError("BAIDU_TRANSFER_DIR_NOT_SELECTED");
+    let directoryIdValue: string | undefined;
+    for (const wait of [0, 500, 1500]) {
+      if (wait) await delay(wait);
+      directoryIdValue = directoryId(await execute(config, ["meta", directory]), directory);
+      if (directoryIdValue) break;
     }
-    confirmTransfer(await execute(config, ["transfer", shareUrl, password]));
-    if (!baiduToolDeletes()) return undefined;
-    // Metadata failure blocks cleanup, not the download of an already successful transfer.
-    const metadata = await execute(config, ["meta", directory]).catch(() => []);
-    return directoryId(metadata, directory);
+    if (!directoryIdValue) throw new BaiduToolError("BAIDU_TRANSFER_DIR_ID_NOT_CONFIRMED");
+    onDirectoryCreated?.(directoryIdValue);
+
+    // Verify the persisted directory used by the next CLI invocation, not the cd message.
+    let selected = false;
+    for (const wait of [0, 500, 1500]) {
+      if (wait) await delay(wait);
+      await execute(config, ["cd", directory]);
+      const current = (await execute(config, ["pwd"])).filter(Boolean);
+      if (current.length === 1 && current[0] === directory) {
+        selected = true;
+        break;
+      }
+    }
+    if (!selected) throw new BaiduToolError("BAIDU_TRANSFER_DIR_NOT_SELECTED");
+    confirmTransfer(await execute(config, password ? ["transfer", shareUrl, password] : ["transfer", shareUrl]));
+    return directoryIdValue;
   });
 }
 
-async function recycleDirectoryIds(config: Config, directory: string) {
+export function readBaiduTransferId(directory: string) {
+  return serialize(async () => {
+    if (!baiduTransferDirectory.test(directory)) throw new Error("INVALID_TRANSFER_DIR");
+    const config = getBaiduToolConfig();
+    await ensureLoggedIn(config);
+    return directoryId(await execute(config, ["meta", directory]), directory);
+  });
+}
+
+export function selectBaiduDirectory(config: Config, directory: string) {
+  return serialize(async () => {
+    if (directory !== "/dev") throw new Error("INVALID_BAIDU_DIRECTORY");
+    await ensureLoggedIn(config);
+    await execute(config, ["cd", directory]);
+    const current = (await execute(config, ["pwd"])).filter(Boolean);
+    if (current.length !== 1 || current[0] !== directory) {
+      throw new BaiduToolError("BAIDU_WORKING_DIRECTORY_NOT_CONFIRMED");
+    }
+  });
+}
+
+export function downloadBaiduPath(config: Config, remotePath: string, localDir: string, onProgress?: (line: string) => void) {
+  return serialize(async () => {
+    await ensureLoggedIn(config);
+  }).then(() => new Promise<void>((done, fail) => {
+    const child = spawn(config.exePath, ["download", "--fullpath", "--saveto", localDir, remotePath], {
+      cwd: dirname(config.exePath), windowsHide: true, env: {
+        ...process.env, WEBDAV_PASSWORD: undefined, BAIDUPCS_GO_CONFIG_DIR: config.configDir,
+        BAIDU_PCS_GO_BDUSS: undefined, BAIDU_PCS_GO_STOKEN: undefined,
+      }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let finished = false;
+    let failed = false;
+    const consume = (raw: string) => {
+      const line = raw.trim();
+      if (/^下载结束\s*[,，]/.test(line)) finished = true;
+      if (/^以下文件下载失败\s*[:：]/.test(line)) failed = true;
+      onProgress?.(line);
+    };
+    for (const stream of [child.stdout, child.stderr]) {
+      if (!stream) continue;
+      stream.setEncoding("utf8");
+      let pending = "";
+      stream.on("data", (chunk: string) => {
+        const lines = (pending + chunk).split(/[\r\n]+/);
+        pending = lines.pop() ?? "";
+        for (const line of lines) if (line) consume(line);
+        // Single-file status updates start with CR but have no trailing newline.
+        if (pending.includes("↓") && /\/s\s+in\s+\S+,\s+left\s+\S+\s+\.{3,}$/.test(pending)) {
+          consume(pending);
+          pending = "";
+        }
+      });
+      stream.on("end", () => { if (pending) consume(pending); });
+    }
+    child.on("error", () => fail(new BaiduToolError("BAIDU_DOWNLOAD_EXEC_FAILED")));
+    child.on("close", (code) => {
+      if (code === 0 && finished && !failed) done();
+      else fail(new BaiduToolError(code === null ? "BAIDU_DOWNLOAD_EXEC_FAILED" : "BAIDU_DOWNLOAD_FAILED"));
+    });
+  }));
+}
+
+async function recycleDirectoryIds(config: Config, directory?: string) {
   const ids = new Set<string>();
   for (let page = 1; page <= 100; page++) {
     const lines = await execute(config, ["recycle", "list", `--page=${page}`]);
     if (!lines.some((line) => /^#\s+fs(?:_|\s+)id\s+文件大小\s+.*\s路径$/i.test(line))) {
-      throw new Error("BaiduPCS-Go could not read the recycle list");
+      throw new BaiduToolError("BAIDU_RECYCLE_LIST_UNREADABLE");
     }
     const rows = lines.filter((line) => /^\d+\s+\d+\s/.test(line));
     for (const row of rows) {
       const columns = row.split(/\s+/);
-      if (columns[2] === "-" && columns.at(-1) === `${directory}/`) {
-        if (!fsId(columns[1])) throw new Error("BaiduPCS-Go returned an invalid recycle ID");
+      if (directory === undefined || (columns[2] === "-" && [directory, `${directory}/`].includes(columns.at(-1) ?? ""))) {
+        if (!fsId(columns[1])) throw new BaiduToolError("BAIDU_RECYCLE_ID_INVALID");
         ids.add(columns[1]);
       }
     }
     if (rows.length < 100) return ids;
   }
-  throw new Error("BaiduPCS-Go recycle list exceeded the page limit");
+  throw new BaiduToolError("BAIDU_RECYCLE_PAGE_LIMIT");
 }
 
-export function deleteBaiduDirectory(config: Config, directory: string, id: string | undefined) {
-  return serialize(async () => {
-    if (!baiduTransferDirectory.test(directory)) throw new Error("INVALID_TRANSFER_DIR");
-    if (!id || !fsId(id)) throw new Error("BaiduPCS-Go could not verify the original transfer directory");
-    await ensureLoggedIn(config);
-    if (directoryId(await execute(config, ["meta", directory]), directory) !== id) {
-      throw new Error("BaiduPCS-Go could not verify the original transfer directory");
-    }
+export function deleteBaiduDirectory(config: Config, directory: string, id: string | undefined, clearEntireBin = false) {
+  return serialize(() => deleteBaiduDirectoryLocked(config, directory, id, clearEntireBin));
+}
 
-    // The recycle entry can have a different ID. Exclude older entries with the same path.
-    const before = await recycleDirectoryIds(config, directory).catch(() => undefined);
+async function clearBaiduRecycleBin(config: Config) {
+  const cleared = await execute(config, ["recycle", "delete", "-all"]);
+  if (!cleared.some((line) => /^清空回收站成功\s*[,，]\s*数量\s*[:：]\s*\d+$/.test(line))) {
+    throw new BaiduToolError("BAIDU_RECYCLE_CLEAR_NOT_CONFIRMED");
+  }
+}
+
+async function deleteBaiduDirectoryLocked(config: Config, directory: string, id: string | undefined, clearEntireBin: boolean) {
+  if (!baiduTransferDirectory.test(directory)) throw new Error("INVALID_TRANSFER_DIR");
+  if (!id || !fsId(id)) throw new BaiduToolError("BAIDU_CLEANUP_DIRECTORY_ID_MISSING");
+  await ensureLoggedIn(config);
+  const actualId = directoryId(await execute(config, ["meta", directory]), directory);
+  if (actualId !== id) {
+    throw new BaiduToolError("BAIDU_CLEANUP_DIRECTORY_ID_MISMATCH");
+  }
+
+  // The recycle entry can have a different ID. Exclude older entries with the same path.
+  const before = clearEntireBin ? undefined : await recycleDirectoryIds(config, directory).catch(() => undefined);
+  let rmConfirmed = false;
+  try {
     const removed = await execute(config, ["rm", directory]);
-    if (!removed.includes("操作成功, 以下文件/目录已删除, 可在网盘文件回收站找回:")) {
-      throw new Error("BaiduPCS-Go did not confirm the directory removal");
-    }
+    rmConfirmed = removed.some((line) => /^操作成功\s*[,，]\s*以下文件\/目录已删除\s*[,，]\s*可在网盘文件回收站找回\s*[:：]$/.test(line));
+    if (!rmConfirmed) throw new BaiduToolError("BAIDU_RM_NOT_CONFIRMED");
+    if (clearEntireBin) return await clearBaiduRecycleBin(config);
 
-    try {
-      if (!before) throw new BaiduToolError("BAIDU_RECYCLE_SNAPSHOT_UNAVAILABLE");
-      const added = [...await recycleDirectoryIds(config, directory)].filter((recycleId) => !before.has(recycleId));
-      if (added.length !== 1) throw new BaiduToolError("BAIDU_RECYCLE_ENTRY_NOT_UNIQUE");
-      const purged = await execute(config, ["recycle", "delete", added[0]]);
-      if (!purged.includes("删除成功")) throw new BaiduToolError("BAIDU_RECYCLE_DELETE_NOT_CONFIRMED");
-    } catch {
-      console.warn("BaiduPCS-Go is clearing the entire recycle bin after unconfirmed item deletion");
-      const cleared = await execute(config, ["recycle", "delete", "-all"]);
-      if (!cleared.some((line) => /^清空回收站成功, 数量: \d+$/.test(line))) {
-        throw new BaiduToolError("BAIDU_RECYCLE_CLEAR_NOT_CONFIRMED");
-      }
+    if (!before) throw new BaiduToolError("BAIDU_RECYCLE_SNAPSHOT_UNAVAILABLE");
+    // The recycle list can lag behind rm. Retry the lookup, never rm itself.
+    let added: string[] = [];
+    for (const wait of [0, 500, 1500]) {
+      if (wait) await delay(wait);
+      added = [...await recycleDirectoryIds(config, directory)].filter((recycleId) => !before.has(recycleId));
+      if (added.length) break;
     }
-  });
+    if (!added.length) throw new BaiduToolError("BAIDU_RECYCLE_ENTRY_NOT_FOUND");
+    if (added.length !== 1) throw new BaiduToolError("BAIDU_RECYCLE_ENTRY_NOT_UNIQUE");
+    const [recycleId] = added;
+    const purged = await execute(config, ["recycle", "delete", recycleId]);
+    if (purged.includes("删除成功")) return;
+
+    // Some builds do not print the exact success line. Check the original entry without issuing another delete.
+    for (const wait of [0, 500, 1500]) {
+      if (wait) await delay(wait);
+      const remaining = await recycleDirectoryIds(config);
+      if (!remaining.has(recycleId)) return;
+    }
+    throw new BaiduToolError("BAIDU_RECYCLE_DELETE_NOT_CONFIRMED");
+  } catch (error) {
+    // A manual retry already uses the whole-bin operation; do not repeat it on failure.
+    if (clearEntireBin) throw error;
+    console.warn("Baidu cleanup falling back to clearing the entire recycle bin", {
+      code: error instanceof BaiduToolError ? error.code : "BAIDU_CLEANUP_DELETE_FAILED",
+    });
+    await clearBaiduRecycleBin(config);
+    // An empty bin does not prove that the original remote directory was removed.
+    if (!rmConfirmed) throw error;
+  }
 }

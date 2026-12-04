@@ -1,9 +1,21 @@
 import { appendFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { createResource, listResourcesByStatus, readBTFile } from "./db";
+import { rmSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { createResource, deleteResource, findResourceDuplicates, listResourcesByStatus, readBTFile } from "./db";
 import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, withShareAccessCode, type ResourceInput } from "./resource-input";
 import { hasConfiguredShareTool } from "../remote/capabilities";
 import { enqueueDownload } from "../rclone/queue";
+
+function removeDownloadedDirectory(title: string) {
+  const root = resolve(process.env.RCLONE_DOWNLOAD_DIR?.trim() || "downloads");
+  const cleanTitle = title.trim().replace(/[<>:"/\\|?*]|[\x00-\x1f]/g, "_").slice(0, 120).replace(/[\s.]+$/, "");
+  const directoryName = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\s*\.|$)/i.test(cleanTitle)
+    ? `_${cleanTitle}` : cleanTitle || "";
+  const directory = resolve(root, directoryName);
+  const pathFromRoot = relative(root, directory);
+  if (!directoryName || !pathFromRoot || pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep}`) || isAbsolute(pathFromRoot)) return;
+  rmSync(directory, { recursive: true, force: true });
+}
 
 /** GET /api/resources 按下载状态返回资源队列的一页。 */
 export function GET(request: Request) {
@@ -55,13 +67,34 @@ export function GET(request: Request) {
   }
 }
 
+/** DELETE /api/resources?id=... 删除非下载中的资源记录。 */
+export function DELETE(request: Request) {
+  if (request.headers.get("sec-fetch-site") === "cross-site") {
+    return Response.json({ error: "请求格式无效。" }, { status: 403 });
+  }
+  const value = new URL(request.url).searchParams.get("id") ?? "";
+  const id = Number(value);
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(id)) {
+    return Response.json({ error: "无效的资源编号。" }, { status: 400 });
+  }
+  try {
+    if (!deleteResource(id, removeDownloadedDirectory)) return Response.json({ error: "记录不存在或正在下载。" }, { status: 409 });
+    return new Response(null, { status: 204 });
+  } catch (error) {
+    console.error("Failed to delete resource", id, error);
+    return Response.json({ error: "无法删除资源记录。" }, { status: 500 });
+  }
+}
+
 /** POST /api/resources 校验并整理资源表单，创建后返回数据库分配的别名。 */
 export async function POST(request: Request) {
-  // 忽略 Content-Type 的参数，规范化媒体类型后检查。跨站请求或非 JSON 请求直接返回 403。
+  // 仅接受 JSON 或 multipart 表单，并拒绝跨站请求。
   const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   const multipart = contentType === "multipart/form-data";
+  // Next.js 可能在 request.url 中使用监听地址；用 Host 获取客户端实际访问的主机和端口。
+  const host = multipart ? request.headers.get("host")?.toLowerCase() : undefined;
   if (request.headers.get("sec-fetch-site") === "cross-site" || (!multipart && contentType !== "application/json") ||
-      (multipart && request.headers.get("origin") !== new URL(request.url).origin)) {
+      (multipart && (!host || request.headers.get("origin") !== `${new URL(request.url).protocol}//${host}`))) {
     return Response.json({ error: "请求格式无效。" }, { status: 403 });
   }
 
@@ -104,6 +137,16 @@ export async function POST(request: Request) {
     return Response.json({ error: "资源链接超过长度限制。" }, { status: 400 });
   }
 
+  if (values.allowDuplicate !== true && values.allowDuplicate !== "true") {
+    try {
+      const duplicates = findResourceDuplicates(input.title, input.panlink);
+      if (duplicates.title || duplicates.link) return Response.json({ duplicates }, { status: 409 });
+    } catch (error) {
+      console.error("Failed to check resource duplicates", error);
+      return Response.json({ error: "无法检查资源是否重复，请稍后重试。" }, { status: 500 });
+    }
+  }
+
   // 原网页链接可留空。填写时必须是无内嵌用户名或密码的 HTTP(S) URL。
   if (input.originLink) {
     const url = URL.canParse(input.originLink) ? new URL(input.originLink) : null;
@@ -144,7 +187,7 @@ export async function POST(request: Request) {
   let download: "skipped" | "queued" | "failed" = "skipped";
   if (input.panType !== "BT" && hasConfiguredShareTool(input.panType)) {
     try {
-      enqueueDownload(input.panlink, false, `/${resource.alias}`, resource.id);
+      await enqueueDownload(input.panlink, false, `/${resource.alias}`, resource.id);
       download = "queued";
     } catch (error) {
       // The record is already committed. Report the enqueue failure separately.

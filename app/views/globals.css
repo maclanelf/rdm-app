@@ -85,9 +85,17 @@ html { scrollbar-gutter: stable; }
 .resource-clear:disabled, fieldset:disabled .resource-clear { opacity: 0.35; }
 
 /* 模态抽屉打开时锁住背景滚动，任务列表在抽屉内独立滚动。 */
-html:has(.download-drawer[open]) {
+html.download-drawer-open {
   overflow: hidden;
   overscroll-behavior: none;
+}
+
+.download-drawer-open body {
+  position: fixed;
+  top: var(--queue-page-top, 0px);
+  left: 0;
+  right: 0;
+  overflow: hidden;
 }
 
 /* 贴底居中的抽屉。先提供 vh 回退，再用动态视口和顶部安全区限制高度。 */
@@ -132,6 +140,63 @@ html:has(.download-drawer[open]) {
 .queue-header { padding-block: 0.875rem 0.5rem; }
 .queue-header h2 { display: flex; align-items: center; gap: 0.625rem; font-size: 1.25rem; font-weight: 650; }
 
+.duplicate-dialog {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  display: none;
+  box-sizing: border-box;
+  width: min(28rem, calc(100% - 2rem));
+  max-width: none;
+  max-height: 90vh;
+  max-height: min(90dvh, 40rem);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+  color: var(--foreground);
+  box-shadow: 0 18px 60px rgb(7 22 29 / 24%);
+}
+
+.duplicate-dialog[open] { display: block; }
+.duplicate-dialog::backdrop { background: rgb(9 24 32 / 54%); }
+.duplicate-dialog-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; padding: 1.5rem; }
+.duplicate-dialog-matches {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  max-height: 9rem;
+  max-height: min(9rem, 26dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.75rem;
+  border-radius: 0.75rem;
+  background: var(--background);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+.duplicate-dialog-matches li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; }
+.duplicate-dialog-matches span { color: var(--muted); }
+.duplicate-dialog-actions { display: flex; justify-content: flex-end; gap: 0.75rem; }
+.duplicate-dialog-actions button { min-height: 2.75rem; font-size: 0.875rem; }
+.duplicate-confirm { border-radius: 0.75rem; padding-inline: 1rem; background: #0f766e; color: white; font-weight: 600; }
+
+@media (max-width: 40rem) {
+  .duplicate-dialog {
+    max-height: 85vh;
+    max-height: 85dvh;
+  }
+
+  .duplicate-dialog-content {
+    padding-block: 1.125rem 1rem;
+    padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
+  }
+  .duplicate-dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.625rem; }
+  .duplicate-dialog-actions button { width: 100%; white-space: nowrap; }
+}
+
 /* 抽屉的按钮和筛选控件共享触控尺寸、边框和过渡。 */
 .resource-reset, .queue-trigger, .queue-close, .download-drawer-footer button {
   min-height: 2.75rem;
@@ -164,8 +229,9 @@ html:has(.download-drawer[open]) {
 /* min-height: 0 允许 Flex 内容区收缩并形成独立滚动区，避免列表撑开抽屉。 */
 .download-drawer-content {
   min-height: 0;
-  flex: 1;
+  flex: 1 1 0px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 0.75rem var(--queue-gutter);

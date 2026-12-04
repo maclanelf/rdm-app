@@ -1,17 +1,32 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { getQuarkPanToolConfig, quarkToolDeletes, runQuarkPanTool } from "../QuarkPanTool/config";
-import { baiduAlias, baiduToolDeletes, baiduTransferDirectory, deleteBaiduDirectory, getBaiduToolConfig, transferBaiduShare } from "../BaiduPCSGo/config";
+import { baiduAlias, baiduToolDeletes, baiduTransferDirectory, BaiduToolError, deleteBaiduDirectory, getBaiduToolConfig, selectBaiduDirectory, transferBaiduShare } from "../BaiduPCSGo/config";
 import { baiduShareFeature, isBaiduAccessCode, parseResourceLink, quarkShareFeature, withShareAccessCode } from "../resources/resource-input";
 
 export type ShareTransfer = {
   directory: string;
   webdavPath: string;
-  transferShare: () => Promise<void>;
-  deleteRemote: () => Promise<void>;
+  transferShare: () => Promise<string | void>;
+  deleteRemote: (clearEntireBin?: boolean) => Promise<void>;
+  baiduNativeCleanup?: () => Promise<void>;
   overridesWebdavDeletion: () => boolean;
 };
 
 type RunWebdav = (args: string[], timeout: number) => Promise<unknown>;
 export type RemoteDeletion = (source: string, runWebdav: RunWebdav) => Promise<void>;
+
+/** Retry only post-download deletion, not verification or transfer. */
+export async function retryPostDownloadCleanup(cleanup: () => Promise<void>) {
+  for (const wait of [0, 1000, 2000, 3000]) {
+    if (wait) await delay(wait);
+    try {
+      await cleanup();
+      return;
+    } catch (error) {
+      if (wait === 3000) throw error;
+    }
+  }
+}
 
 // WebDAV paths also map to local filenames.
 export function isWebdavPath(path: string) {
@@ -24,17 +39,20 @@ export function isWebdavPath(path: string) {
 
 type ShareTool = {
   isConfigured: () => boolean;
-  prepare: (input: string, transferDir?: string, accessCode?: string) => ShareTransfer;
+  deletesTransfer: () => boolean;
+  prepare: (input: string, transferDir?: string, accessCode?: string, retry?: { originalDirectoryId?: string }) => ShareTransfer;
 };
 
 // Register additional tools by the same panType saved in the resource table.
 const shareTools = new Map<string, ShareTool>([
   ["夸克", {
     isConfigured: () => Boolean(process.env.QUARK_PAN_TOOL_EXE_PATH?.trim()),
+    deletesTransfer: quarkToolDeletes,
     prepare: prepareQuarkTransfer,
   }],
   ["百度", {
     isConfigured: () => Boolean(process.env.BAIDU_PCS_GO_EXE_PATH?.trim()),
+    deletesTransfer: baiduToolDeletes,
     prepare: prepareBaiduTransfer,
   }],
 ]);
@@ -81,12 +99,12 @@ export function toolOverridesWebdavDeletion() {
   return quarkToolDeletes();
 }
 
-function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: string): ShareTransfer {
+function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: string, retry?: { originalDirectoryId?: string }): ShareTransfer {
   const share = URL.canParse(input) ? new URL(input) : null;
   if (input.length > 2048 || !share) throw new Error("INVALID_SHARE");
   const feature = baiduShareFeature(share);
   const password = share.searchParams.get("pwd")?.trim() || accessCode?.trim() || parseResourceLink(input)?.accessCode || "";
-  if (!feature || !isBaiduAccessCode(password)) throw new Error("INVALID_SHARE");
+  if (!feature || (password && !isBaiduAccessCode(password))) throw new Error("INVALID_SHARE");
   const shareUrl = withShareAccessCode(`https://pan.baidu.com/s/${feature}`, password);
 
   const target = transferDir?.trim() ?? "";
@@ -95,16 +113,32 @@ function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: 
   const config = getBaiduToolConfig();
   if (!isWebdavPath(config.alias) || config.alias.includes("/")) throw new Error("INVALID_BAIDU_CONFIG");
 
-  let transferredId: string | undefined;
+  let transferredId = retry?.originalDirectoryId;
+  const cleanup = async (clearEntireBin = false) => {
+    if (!transferredId) throw new BaiduToolError("BAIDU_CLEANUP_DIRECTORY_ID_MISSING");
+    await selectBaiduDirectory(config, "/dev");
+    await deleteBaiduDirectory(config, directory, transferredId, clearEntireBin);
+  };
   return {
     directory,
     webdavPath: `${config.alias}${directory}`,
     transferShare: async () => {
-      transferredId = await transferBaiduShare(config, directory, shareUrl, password);
+      transferredId = await transferBaiduShare(config, directory, shareUrl, password, (id) => {
+        transferredId = id;
+      });
+      return transferredId;
     },
-    deleteRemote: () => deleteBaiduDirectory(config, directory, transferredId),
+    deleteRemote: cleanup,
+    baiduNativeCleanup: cleanup,
     overridesWebdavDeletion: baiduToolDeletes,
   };
+}
+
+/** Native downloads never inherit a WebDAV deletion request. Only managed Baidu transfers can be cleaned. */
+export function prepareBaiduNativeDeletion(transfer: ShareTransfer | undefined, requested: boolean) {
+  const cleanup = baiduToolDeletes() ? transfer?.baiduNativeCleanup : undefined;
+  if (!cleanup && requested) throw new Error(baiduToolDeletes() ? "WEBDAV_DELETE_OVERRIDDEN" : "DELETE_DISABLED");
+  return cleanup;
 }
 
 /** Select the cleanup operation at enqueue time. The caller verifies the download before running it. */
@@ -112,7 +146,7 @@ export function prepareRemoteDeletion(transfer: ShareTransfer | undefined, reque
   const overridesWebdavDeletion = transfer?.overridesWebdavDeletion ??
     (path.split("/", 1)[0].toLowerCase() === baiduAlias().toLowerCase() ? baiduToolDeletes : toolOverridesWebdavDeletion);
   if (overridesWebdavDeletion()) {
-    if (transfer) return transfer.deleteRemote;
+    if (transfer) return () => transfer.deleteRemote();
     if (requested) throw new Error("WEBDAV_DELETE_OVERRIDDEN");
     return undefined;
   }

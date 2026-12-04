@@ -118,6 +118,7 @@ const emptyDetails = {
 
 /** 资源录入页：解析用户粘贴的分享信息，并把表单字段提交给资源接口。 */
 export default function Home() {
+  const duplicateDialog = useRef<HTMLDialogElement>(null);
   const [title, setTitle] = useState("");
   const [panlink, setPanlink] = useState("");
   const [accessCode, setAccessCode] = useState("");
@@ -126,6 +127,7 @@ export default function Home() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [savedAlias, setSavedAlias] = useState("");
+  const [duplicates, setDuplicates] = useState<{ title?: string; link?: string }>({});
   // 记录上次解析出的链接，仅用于判断是否需要重新自动填充，无需触发渲染。
   const parsedLink = useRef("");
 
@@ -176,6 +178,38 @@ export default function Home() {
     return true;
   }
 
+  async function save(fields: FormData, isBT: boolean, allowDuplicate = false) {
+    if (allowDuplicate) fields.set("allowDuplicate", "true");
+    setSending(true);
+    setError("");
+    setSavedAlias("");
+    try {
+      const response = await fetch("/api/resources", {
+        method: "POST",
+        headers: isBT ? undefined : { "Content-Type": "application/json" },
+        body: isBT ? fields : JSON.stringify(Object.fromEntries(fields)),
+      });
+      const result = await response.json();
+      if (response.status === 409 && result.duplicates) {
+        setDuplicates({
+          title: result.duplicates.title ? sanitizeResourceTitle(String(fields.get("title") ?? "")) : undefined,
+          link: result.duplicates.link ? String(fields.get("panlink") ?? "").trim() : undefined,
+        });
+        duplicateDialog.current?.showModal();
+        return;
+      }
+      if (!response.ok) {
+        setError(result.error ?? "无法保存资源，请稍后重试。");
+        return;
+      }
+      setSavedAlias(result.alias);
+    } catch {
+      setError("无法保存资源，请稍后重试。");
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -191,29 +225,7 @@ export default function Home() {
       }
     }
     const isBT = panType.trim() === "BT";
-    setSending(true);
-    setError("");
-    setSavedAlias("");
-    try {
-      const response = await fetch("/api/resources", {
-        method: "POST",
-        headers: isBT ? undefined : { "Content-Type": "application/json" },
-        body: isBT ? fields : JSON.stringify(Object.fromEntries(fields)),
-      });
-      const result = await response.json();
-      // 校验或保存失败时保留原输入，方便用户修正或重试。
-      if (!response.ok) {
-        setError(result.error ?? "无法保存资源，请稍后重试。");
-        return;
-      }
-
-      resetFields();
-      setSavedAlias(result.alias);
-    } catch {
-      setError("无法保存资源，请稍后重试。");
-    } finally {
-      setSending(false);
-    }
+    await save(fields, isBT);
   }
 
   return (
@@ -321,6 +333,31 @@ export default function Home() {
         {error && <p role="alert" className="mt-4 text-sm text-red-700 dark:text-red-400">{error}</p>}
         {savedAlias && <p role="status" className="mt-4 text-sm text-teal-800 dark:text-teal-300">资源已保存，别名 <strong className="font-mono">{savedAlias}</strong>。</p>}
       </form>
+      <dialog ref={duplicateDialog} aria-labelledby="duplicate-title" aria-describedby="duplicate-question" className="duplicate-dialog">
+        <div className="duplicate-dialog-content">
+          <h2 id="duplicate-title" className="text-lg font-semibold">发现重复资源</h2>
+          <ul className="duplicate-dialog-matches" aria-label="重复项" tabIndex={0}>
+            {duplicates.title && <li><strong>标题重复</strong><span>{duplicates.title}</span></li>}
+            {duplicates.link && <li><strong>链接重复</strong><span>{duplicates.link}</span></li>}
+          </ul>
+          <p id="duplicate-question" className="text-sm leading-6">可能已经添加过，是否重复添加？</p>
+          <div className="duplicate-dialog-actions">
+            <button type="button" autoFocus className="resource-reset" onClick={() => duplicateDialog.current?.close()}>取消</button>
+            <button type="button" className="duplicate-confirm"
+              onClick={() => {
+                duplicateDialog.current?.close();
+                const form = document.querySelector<HTMLFormElement>(".resource-form");
+                if (!form) return;
+                const fields = new FormData(form);
+                const link = parseResourceLink(panlink);
+                if (link && (link.panType === "百度" || link.panType === "夸克")) {
+                  fields.set("panlink", withShareAccessCode(link.panlink, accessCode.trim() || link.accessCode));
+                }
+                void save(fields, panType.trim() === "BT", true);
+              }}>仍然添加</button>
+          </div>
+        </div>
+      </dialog>
     </main>
   );
 }

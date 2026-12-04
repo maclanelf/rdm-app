@@ -60,8 +60,18 @@ export function withShareAccessCode(link: string, accessCode: string) {
   return url.href;
 }
 
+/** 为复制用的网盘链接设置 pwd，不改变下载流程使用的链接。 */
+export function formatShareLinkForCopy(link: string, accessCode: string) {
+  if (!accessCode || !URL.canParse(link)) return link;
+  const url = new URL(link);
+  if (url.protocol !== "https:" && url.protocol !== "http:") return link;
+  if (url.searchParams.getAll("pwd").length === 1 && url.searchParams.get("pwd") === accessCode) return link;
+  url.searchParams.set("pwd", accessCode);
+  return url.href;
+}
+
 // 队列筛选允许的状态与数据库约束一致。默认查看下载中的资源，每页最多 10 条。
-export const resourceStatuses = ["未下载", "下载中", "已下载"] as const;
+export const resourceStatuses = ["未下载", "下载中", "已下载", "转存失败"] as const;
 export type ResourceStatus = (typeof resourceStatuses)[number];
 export const resourceQueueStatuses = ["全部", ...resourceStatuses] as const;
 export type ResourceQueueStatus = (typeof resourceQueueStatuses)[number];
@@ -76,9 +86,13 @@ export type ResourceQueueItem = {
   id: number;
   title: string;
   panType: string;
+  panlink: string | null;
+  accessCode: string | null;
   alias: string | null;
   status: ResourceStatus;
   remoteDeleted: 0 | 1;
+  hasTransferCheckpoint: 0 | 1;
+  downloadError: string | null;
   createtime: string | null;
   updatetime: string | null;
 };
