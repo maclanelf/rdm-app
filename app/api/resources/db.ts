@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import Database from "libsql";
-import { baiduShareFeature, quarkShareFeature, resourceQueuePageSize, withShareProtocol, type ResourceInput, type ResourceQueueItem, type ResourceQueuePage, type ResourceQueueStatus } from "./resource-input";
+import { baiduShareFeature, quarkShareFeature, resourceQueuePageSize, withShareProtocol, type ManualResourceStatus, type ResourceInput, type ResourceQueueItem, type ResourceQueuePage, type ResourceQueueStatus } from "./resource-input";
 
 const chinaNow = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '+8 hours') || '+08:00'";
 const remoteDeletedColumn = "remoteDeleted INTEGER NOT NULL DEFAULT 0 CHECK (remoteDeleted IN (0, 1))";
@@ -193,19 +193,23 @@ function normalizeResourceLink(link: string) {
 }
 
 /** 仅删除非下载中的资源记录，避免删除仍由队列处理的任务。 */
-export function deleteResource(id: number, removeLocalDirectory: (title: string) => void) {
+export function deleteResource(id: number, removeLocalDirectory: (title: string) => void, expectedAlias?: string | null) {
   const db = openDatabase();
   try {
     return db.transaction(() => {
-      const resource = db.prepare("SELECT title FROM resource WHERE id = ? AND status <> '下载中'").get(id) as
-        { title: string } | undefined;
-      if (!resource) return false;
+      const resource = db.prepare("SELECT title, alias FROM resource WHERE id = ? AND status <> '下载中'").get(id) as
+        { title: string; alias: string | null } | undefined;
+      if (!resource || (expectedAlias !== undefined && resource.alias !== expectedAlias)) return false;
       removeLocalDirectory(resource.title);
       return db.prepare("DELETE FROM resource WHERE id = ? AND status <> '下载中'").run(id).changes === 1;
     }).immediate();
   } finally {
     db.close();
   }
+}
+
+export function setManualResourceStatus(id: number, alias: string | null, expectedStatus: ManualResourceStatus, status: ManualResourceStatus) {
+  return updateResourceDownload(id, status, undefined, expectedStatus, undefined, undefined, alias);
 }
 
 export function createResource(input: ResourceInput, torrent?: { bytes: Buffer; name: string }) {

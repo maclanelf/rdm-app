@@ -72,6 +72,11 @@ export function retryResourceDownload(resourceId: number) {
   return enqueue({ requestedResourceId: resourceId });
 }
 
+export function isResourceBusy(resourceId: number) {
+  return remoteCleanups.has(resourceId) || jobs.some((job) =>
+    (job.status === "queued" || job.status === "downloading") && jobOptions.get(job)?.resourceId === resourceId);
+}
+
 export async function retryResourceCleanup(resourceId: number) {
   const resource = resolveDownloadResource(resourceId, undefined, "");
   if (!resource) throw new Error("RESOURCE_NOT_FOUND");

@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { formatShareLinkForCopy, panTypes, parseResourceLink, resourceQueueSearchLimit, resourceQueueStatuses, type ResourceQueuePage, type ResourceQueueStatus } from "../../api/resources/resource-input";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { formatShareLinkForCopy, manualResourceStatuses, panTypes, parseResourceLink, resourceQueueSearchLimit, resourceQueueStatuses, type ManualResourceStatus, type ResourceQueueItem, type ResourceQueuePage, type ResourceQueueStatus } from "../../api/resources/resource-input";
 import type { listActiveDownloads } from "../../api/rclone/queue";
 import { formatBytes } from "./format-bytes";
 import styles from "./drawer.module.css";
@@ -37,9 +37,12 @@ function DownloadStatus({ children, retryId, title, onAccepted }: {
 }) {
   const [state, setState] = useState<"idle" | "pending" | "accepted">("idle");
   const [message, setMessage] = useState("");
+  const retryDialog = useRef<HTMLDialogElement>(null);
+  const retryDialogId = useId();
 
   async function retry() {
-    if (retryId === undefined) return;
+    if (retryId === undefined || state !== "idle") return;
+    retryDialog.current?.close();
     setState("pending");
     setMessage("");
     try {
@@ -66,11 +69,23 @@ function DownloadStatus({ children, retryId, title, onAccepted }: {
   return <div className={styles.statusActions}>
     {children}
     {retryId !== undefined && <>
-      <button type="button" className={styles.retryButton} disabled={state !== "idle"}
-        aria-label={`${title}：重新下载`} onClick={retry}>
+      <button type="button" className={styles.retryButton} disabled={state !== "idle"} aria-haspopup="dialog"
+        aria-label={`${title}：重新下载`} onClick={() => retryDialog.current?.showModal()}>
         {state === "pending" ? "提交中…" : state === "accepted" ? "已提交" : "重新下载"}
       </button>
       <span role="status" className={`${styles.secondary} ${styles.retryMessage}`}>{message}</span>
+      <dialog ref={retryDialog} className="duplicate-dialog" aria-labelledby={retryDialogId}
+        aria-describedby={`${retryDialogId}-description`} onClose={(event) => event.stopPropagation()}>
+        <div className="duplicate-dialog-content">
+          <h3 id={retryDialogId}>确认重新下载</h3>
+          <p className={styles.actionResource}>{title}</p>
+          <p id={`${retryDialogId}-description`} className={styles.secondary}>确认后，此资源将重新加入下载队列。</p>
+          <div className="duplicate-dialog-actions">
+            <button type="button" autoFocus className="resource-reset" onClick={() => retryDialog.current?.close()}>取消</button>
+            <button type="button" className="duplicate-confirm" onClick={() => void retry()}>确认重新下载</button>
+          </div>
+        </div>
+      </dialog>
     </>}
   </div>;
 }
@@ -353,25 +368,61 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
   const [result, setResult] = useState<{ query: string; status: ResourceQueueStatus; filtered: boolean; data: ResourceQueuePage } | null>(null);
   const [failedQuery, setFailedQuery] = useState<string | null>(null);
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const [deleteError, setDeleteError] = useState("");
+  const [action, setAction] = useState<{ kind: "status" | "delete"; item: ResourceQueueItem } | null>(null);
+  const [nextStatus, setNextStatus] = useState<ManualResourceStatus>("未下载");
+  const [savingAction, setSavingAction] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [actionMessage, setActionMessage] = useState("");
+  const actionDialog = useRef<HTMLDialogElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const data = result?.data;
   const current = result?.query === query;
   const failed = failedQuery === query;
   const pending = !current && !failed;
 
-  async function removeResource(id: number, title: string) {
-    if (!window.confirm(`确定删除“${title}”及其本地下载目录和文件吗？此操作不可撤销。`)) return;
-    setDeleteError("");
+  useLayoutEffect(() => {
+    if (action) actionDialog.current?.showModal();
+  }, [action]);
+
+  function openAction(kind: "status" | "delete", item: ResourceQueueItem) {
+    if (item.status === "下载中") return;
+    setAction({ kind, item });
+    setNextStatus(item.status);
+    setActionError("");
+    setActionMessage("");
+  }
+
+  async function submitAction() {
+    if (!action || savingAction) return;
+    const { kind, item: { id, alias, status } } = action;
+    const deleting = kind === "delete";
+    if (!deleting && nextStatus === status) return;
+    setSavingAction(true);
+    setActionError("");
+    const fallback = deleting ? "删除失败，请稍后重试。" : "无法更新下载状态，请稍后重试。";
     try {
-      const response = await fetch(`/api/resources?id=${id}`, { method: "DELETE" });
+      const response = deleting
+        ? await fetch(`/api/resources?${new URLSearchParams({ id: String(id), alias: alias ?? "" })}`, { method: "DELETE" })
+        : await fetch("/api/resources", {
+          method: "PATCH", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, alias, status: nextStatus, expectedStatus: status }),
+        });
       if (!response.ok) {
-        setDeleteError(response.status === 409 ? "该记录正在下载，无法删除。" : "删除失败，请稍后重试。");
+        if (response.status === 409) {
+          setRefreshVersion((version) => version + 1);
+          setActionError("记录已变更，或任务正在下载或清理。请关闭弹窗后重试。");
+        } else {
+          setActionError(fallback);
+        }
         return;
       }
+      setActionMessage(deleting ? "已删除资源记录。" : `已将下载状态改为“${nextStatus}”。`);
       setRefreshVersion((version) => version + 1);
+      actionDialog.current?.close();
     } catch {
-      setDeleteError("删除失败，请稍后重试。");
+      setActionError(fallback);
+    } finally {
+      setSavingAction(false);
     }
   }
 
@@ -417,7 +468,7 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
         </dl>}
         {/* 尚无成功结果时显示骨架。切换查询时保留旧结果并标记过期，同时从辅助技术中隐藏。 */}
         {failed && <p role="status" className="queue-message">无法读取下载队列，请切换筛选或重新打开后再试。</p>}
-        {deleteError && <p role="alert" className="queue-message">{deleteError}</p>}
+        {actionMessage && <p role="status" className="queue-message">{actionMessage}</p>}
         {!data && pending && (
           <div className="queue-skeleton">
             <span className="sr-only" role="status">正在加载…</span>
@@ -438,14 +489,20 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
                   <DownloadStatus key={`${item.id}:${item.alias}:${item.status}:${item.updatetime}`}
                     retryId={item.status !== "下载中" ? item.id : undefined} title={item.title}
                     onAccepted={() => setRefreshVersion((version) => version + 1)}>
-                    <span className="queue-status" data-tone={item.status === "下载中" ? "active" : item.status === "已下载" ? "done" : "idle"}>{item.status}</span>
-                  </DownloadStatus>
-                  {item.status !== "下载中" && <button type="button" className={styles.deleteButton}
-                    aria-label={`删除资源记录：${item.title}`} title="删除记录" onClick={() => void removeResource(item.id, item.title)}>
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M3 6h18M8 6V4h8v2m3 0-.9 14H5.9L5 6m4 4v6m6-6v6" />
-                    </svg>
-                  </button>}
+                     <button type="button" className={`queue-status ${styles.statusButton}`} disabled={item.status === "下载中"}
+                       data-tone={item.status === "下载中" ? "active" : item.status === "已下载" ? "done" : "idle"}
+                       aria-haspopup={item.status !== "下载中" ? "dialog" : undefined}
+                       aria-label={item.status !== "下载中" ? `${item.status}，调整下载状态：${item.title}` : undefined}
+                       onClick={() => openAction("status", item)}>{item.status}</button>
+                   </DownloadStatus>
+                   {item.status !== "下载中" && (
+                     <button type="button" className={styles.deleteButton} aria-haspopup="dialog"
+                       aria-label={`删除资源记录：${item.title}`} title="删除记录" onClick={() => openAction("delete", item)}>
+                       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                         <path d="M3 6h18M8 6V4h8v2m3 0-.9 14H5.9L5 6m4 4v6m6-6v6" />
+                       </svg>
+                     </button>
+                   )}
                   </div>
                   {item.status === "转存失败" && <p className={styles.secondary}>
                     {(item.downloadError && transferErrorMessages[item.downloadError]) || "转存失败，可重新下载。"}
@@ -482,6 +539,37 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
         </p>
         <button type="button" disabled={!current || !data || data.page >= data.totalPages} onClick={() => data && onPageChange(data.page + 1)}>下一页</button>
       </nav>
+      <dialog ref={actionDialog} className={`duplicate-dialog ${styles.actionDialog}`} aria-labelledby="queue-action-title" aria-describedby="queue-action-description"
+        onCancel={(event) => { if (savingAction) event.preventDefault(); }}
+        onClose={(event) => {
+          event.stopPropagation();
+          if (!event.currentTarget.open) setAction(null);
+        }}>
+        <div className="duplicate-dialog-content">
+          <h3 id="queue-action-title">{action?.kind === "delete" ? "确认删除资源" : "调整下载状态"}</h3>
+          <p className={styles.actionResource}>{action?.item.title}</p>
+          <p id="queue-action-description" className={styles.secondary}>{action?.kind === "delete"
+            ? "将删除资源记录及其本地下载目录和文件。此操作不可撤销。"
+            : "仅修改记录状态，不会开始下载或更改文件。"}</p>
+          {action?.kind === "status" && <label className={styles.actionField}>
+            <span>下载状态</span>
+            <select value={nextStatus} disabled={savingAction}
+              onChange={(event) => setNextStatus(event.target.value as ManualResourceStatus)}>
+              {manualResourceStatuses.map((value) => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </label>}
+          {actionError && <p role="alert" className={styles.actionError}>{actionError}</p>}
+          <div className="duplicate-dialog-actions">
+            <button type="button" autoFocus className="resource-reset" disabled={savingAction}
+              onClick={() => actionDialog.current?.close()}>取消</button>
+            <button type="button" className={action?.kind === "delete" ? styles.confirmDelete : "duplicate-confirm"}
+              onClick={() => void submitAction()}
+              disabled={savingAction || !action || (action.kind === "status" && nextStatus === action.item.status)}>
+              {action?.kind === "delete" ? (savingAction ? "删除中…" : "确认删除") : (savingAction ? "保存中…" : "保存状态")}
+            </button>
+          </div>
+        </div>
+      </dialog>
     </>
   );
 }

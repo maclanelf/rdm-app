@@ -73,6 +73,8 @@ export function formatShareLinkForCopy(link: string, accessCode: string) {
 // 队列筛选允许的状态与数据库约束一致。默认查看下载中的资源，每页最多 10 条。
 export const resourceStatuses = ["未下载", "下载中", "已下载", "转存失败"] as const;
 export type ResourceStatus = (typeof resourceStatuses)[number];
+export const manualResourceStatuses = resourceStatuses.filter((status) => status !== "下载中");
+export type ManualResourceStatus = (typeof manualResourceStatuses)[number];
 export const resourceQueueStatuses = ["全部", ...resourceStatuses] as const;
 export type ResourceQueueStatus = (typeof resourceQueueStatuses)[number];
 export const defaultQueueStatus: ResourceStatus = "下载中";

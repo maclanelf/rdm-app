@@ -1,10 +1,10 @@
 import { appendFile } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { createResource, deleteResource, findResourceDuplicates, listResourcesByStatus, readBTFile } from "./db";
-import { defaultQueueStatus, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, withShareAccessCode, type ResourceInput } from "./resource-input";
+import { createResource, deleteResource, findResourceDuplicates, listResourcesByStatus, readBTFile, setManualResourceStatus } from "./db";
+import { defaultQueueStatus, manualResourceStatuses, parseResourceLink, resourceFieldLimits, resourceQueueSearchLimit, resourceQueueStatuses, sanitizeResourceTitle, withShareAccessCode, type ResourceInput } from "./resource-input";
 import { hasConfiguredShareTool } from "../remote/capabilities";
-import { enqueueDownload } from "../rclone/queue";
+import { enqueueDownload, isResourceBusy } from "../rclone/queue";
 
 function removeDownloadedDirectory(title: string) {
   const root = resolve(process.env.RCLONE_DOWNLOAD_DIR?.trim() || "downloads");
@@ -72,17 +72,48 @@ export function DELETE(request: Request) {
   if (request.headers.get("sec-fetch-site") === "cross-site") {
     return Response.json({ error: "请求格式无效。" }, { status: 403 });
   }
-  const value = new URL(request.url).searchParams.get("id") ?? "";
+  const params = new URL(request.url).searchParams;
+  const value = params.get("id") ?? "";
   const id = Number(value);
   if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(id)) {
     return Response.json({ error: "无效的资源编号。" }, { status: 400 });
   }
   try {
-    if (!deleteResource(id, removeDownloadedDirectory)) return Response.json({ error: "记录不存在或正在下载。" }, { status: 409 });
+    const alias = params.has("alias") ? params.get("alias") || null : undefined;
+    if (isResourceBusy(id) || !deleteResource(id, removeDownloadedDirectory, alias)) {
+      return Response.json({ error: "记录已变更，或任务正在下载或清理。" }, { status: 409 });
+    }
     return new Response(null, { status: 204 });
   } catch (error) {
     console.error("Failed to delete resource", id, error);
     return Response.json({ error: "无法删除资源记录。" }, { status: 500 });
+  }
+}
+
+export async function PATCH(request: Request) {
+  const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (request.headers.get("sec-fetch-site") === "cross-site" || contentType !== "application/json") {
+    return Response.json({ error: "请求格式无效。" }, { status: 403 });
+  }
+  const body: unknown = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "请求格式无效。" }, { status: 400 });
+  }
+  const { id, alias, status, expectedStatus } = body as Record<string, unknown>;
+  const next = manualResourceStatuses.find((value) => value === status);
+  const previous = manualResourceStatuses.find((value) => value === expectedStatus);
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || (alias !== null && typeof alias !== "string") ||
+      !next || !previous || next === previous) {
+    return Response.json({ error: "无效的资源编号或下载状态。" }, { status: 400 });
+  }
+  try {
+    if (isResourceBusy(id) || !setManualResourceStatus(id, alias, previous, next)) {
+      return Response.json({ error: "记录已变更，或任务正在下载或清理。" }, { status: 409 });
+    }
+    return new Response(null, { status: 204 });
+  } catch (error) {
+    console.error("Failed to update resource status", id, error);
+    return Response.json({ error: "无法更新下载状态。" }, { status: 500 });
   }
 }
 
