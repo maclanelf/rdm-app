@@ -4,7 +4,8 @@ import { mkdir, stat as statLocal } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { baiduAlias, baiduNativeDownloadEnabled, readBaiduTransferId, BaiduToolError } from "../BaiduPCSGo/config";
+import { baiduAlias, baiduNativeDownloadEnabled, readBaiduTransferId, BaiduToolError, logBaiduTrace,
+  redactBaiduTraceOutput, traceBaiduExec, withBaiduTrace } from "../BaiduPCSGo/config";
 import { downloadNatively } from "../BaiduPCSGo/download";
 import { getShareTool, isWebdavPath, prepareBaiduNativeDeletion, prepareRemoteDeletion, retryPostDownloadCleanup, type RemoteDeletion, type ShareTransfer } from "../remote/capabilities";
 import { markTransferCheckpoint, resolveDownloadResource, updateResourceCleanup, updateResourceDownload } from "../resources/db";
@@ -100,7 +101,21 @@ export async function retryResourceCleanup(resourceId: number) {
   remoteCleanups.set(resourceId, path);
   try {
     try {
-      await remove();
+      // BAIDUPCSGO_DIAG: Manual cleanup has its own trace ID and shares the resource/directory identifiers.
+      if (transfer.baiduNativeCleanup) {
+        await withBaiduTrace({ traceId: randomUUID(), resourceId, directory }, async () => {
+          logBaiduTrace("manual-cleanup.start");
+          try {
+            await remove();
+            logBaiduTrace("manual-cleanup.result", { status: "confirmed-by-app" });
+          } catch (error) {
+            logBaiduTrace("manual-cleanup.result", { status: "failed", code: error instanceof BaiduToolError ? error.code : "REMOTE_CLEANUP_FAILED" });
+            throw error;
+          }
+        });
+      } else {
+        await remove();
+      }
     } catch (error) {
       const code = error instanceof BaiduToolError ? error.code : "REMOTE_CLEANUP_FAILED";
       updateResourceCleanup(resourceId, resource.alias, checkpoint, code);
@@ -148,7 +163,7 @@ async function enqueue({ input, deleteAfterDownload = false, transferDir, reques
     if (candidate && candidate.directory === directory && candidate.webdavPath === webdavPath) {
       // Baidu needs the original directory ID for safe permanent cleanup, including through WebDAV.
       const exists = candidate.baiduNativeCleanup
-        ? Boolean(originalId && await readBaiduTransferId(candidate.directory).catch(() => {
+        ? Boolean(originalId && await withBaiduTrace({ traceId: id, resourceId, directory }, () => readBaiduTransferId(candidate.directory)).catch(() => { // BAIDUPCSGO_DIAG
           throw new Error("TRANSFER_STATUS_UNAVAILABLE");
         }) === originalId)
         : await transferExists(candidate.webdavPath);
@@ -189,10 +204,22 @@ async function enqueue({ input, deleteAfterDownload = false, transferDir, reques
     const url = URL.canParse(raw) ? new URL(raw) : null;
     if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("INVALID_CONFIG");
   }
-  const execute = async (job: Download) => {
+  const runDownload = async (job: Download) => {
     if (native) await downloadNatively(job, alias, resource?.title, managedTransfer?.transferShare, nativeCleanup, reuseTransfer);
     else await downloadViaWebdav(job, { transfer: managedTransfer, deleteRemote: webdavCleanup, title: resource?.title, reuseTransfer });
   };
+  // BAIDUPCSGO_DIAG: Scope all subprocess and workflow events to this task, including concurrent jobs.
+  const execute = (job: Download) => !native && !transfer?.baiduNativeCleanup ? runDownload(job) :
+    withBaiduTrace({ traceId: job.id, resourceId, directory: transfer?.directory }, async () => {
+      logBaiduTrace("workflow.start", { backend: native ? "native" : "webdav", reuseTransfer, cleanupEnabled: Boolean(nativeCleanup || webdavCleanup) });
+      try {
+        await runDownload(job);
+        logBaiduTrace("workflow.result", { status: "downloaded", deletion: job.deletion ?? "skipped", code: job.error });
+      } catch (error) {
+        logBaiduTrace("workflow.result", { status: "failed", phase: job.phase, code: error instanceof BaiduToolError ? error.code : job.error });
+        throw error;
+      }
+    });
   // 等待任务最多 100 个。记录达到 150 条时尝试淘汰最早的终态任务，保留等待和执行中的任务。
   if (jobs.filter((job) => job.status === "queued").length >= 100) throw new Error("QUEUE_FULL");
   if (resourceId !== undefined && jobs.some((job) => (job.status === "queued" || job.status === "downloading") &&
@@ -337,9 +364,11 @@ async function downloadViaWebdav(job: Download, { transfer, deleteRemote, title,
     throw error;
   });
   const source = `rdmwebdav:${job.path}`;
+  // BAIDUPCSGO_DIAG: Exclude webdavOptions/obscure, whose output contains the obscured password.
+  const runWebdav = (args: string[], timeout: number) => traceBaiduExec("rclone", args, () => run(exe, args, { ...options, timeout }));
   if (transfer && !reuseTransfer) {
     // 转存前检查目标目录，防止复用时混入旧数据。仅目录不存在可按空目录处理。
-    const existing = await run(exe, ["lsf", "--max-depth", "1", source], { ...options, timeout: 30_000 })
+    const existing = await runWebdav(["lsf", "--max-depth", "1", source], 30_000)
       .catch((error) => {
         if (error.code !== 3) { // Rclone 退出码 3 表示目录不存在。
           job.error = "TRANSFER_WEBDAV_PREFLIGHT_FAILED";
@@ -368,7 +397,7 @@ async function downloadViaWebdav(job: Download, { transfer, deleteRemote, title,
     job.phase = "download";
   }
   // 分享转存预期得到目录，直接下载预期得到文件。类型不符时在创建本地任务目录前终止。
-  const { stdout } = await run(exe, ["lsjson", "--stat", source], { ...options, timeout: 30_000 });
+  const { stdout } = await runWebdav(["lsjson", "--stat", source], 30_000);
   const stat = JSON.parse(stdout);
   if (stat?.IsDir !== Boolean(transfer)) throw new Error("Unexpected WebDAV item type");
   if (!stat.IsDir && Number.isFinite(stat.Size) && stat.Size >= 0) job.totalBytes = stat.Size;
@@ -397,15 +426,32 @@ async function downloadViaWebdav(job: Download, { transfer, deleteRemote, title,
     // 转存任务复制目录内容并保留空子目录，直接下载使用 copyto 写入指定文件。
     // 单任务限制为一个传输且关闭多线程流，每秒从标准错误读取 JSON 统计。
     const copyArgs = transfer ? ["copy", source, output, "--create-empty-src-dirs"] : ["copyto", source, output];
-    const child = spawn(exe, [...copyArgs, "--transfers", "1", "--multi-thread-streams", "0",
-      "--use-json-log", "--stats", "1s", "--stats-log-level", "NOTICE"],
-    { ...options, stdio: ["ignore", "ignore", "pipe"] });
-    child.on("error", fail);
+    const args = [...copyArgs, "--transfers", "1", "--multi-thread-streams", "0",
+      "--use-json-log", "--stats", "1s", "--stats-log-level", "NOTICE"];
+    // BAIDUPCSGO_DIAG: Keep non-progress stderr, bounded for large transfers.
+    const tracing = Boolean(transfer?.baiduNativeCleanup);
+    const loggedArgs = tracing ? args.map((arg) => redactBaiduTraceOutput(arg)) : [];
+    const started = Date.now();
+    let stderr = "";
+    let outputTruncated = false;
+    let spawnCode: string | undefined;
+    const record = (line: string) => {
+      if (!tracing) return;
+      const text = stderr + redactBaiduTraceOutput(line) + "\n";
+      outputTruncated ||= text.length > 32_768;
+      stderr = text.slice(-32_768);
+    };
+    logBaiduTrace("command.start", { tool: "rclone", args: loggedArgs });
+    const child = spawn(exe, args, { ...options, stdio: ["ignore", "ignore", "pipe"] });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      spawnCode = error.code;
+      fail(error);
+    });
     const lines = createInterface({ input: child.stderr });
     lines.on("line", (line) => {
       try {
         const { stats } = JSON.parse(line);
-        if (!stats) return;
+        if (!stats) return record(line);
         job.bytes = stats.bytes ?? 0;
         job.speed = stats.speed ?? 0;
         // 优先使用源大小，缺失时使用统计总量。复制期间最多显示 99%，避免提前报满。
@@ -413,18 +459,21 @@ async function downloadViaWebdav(job: Download, { transfer, deleteRemote, title,
         if (Number.isFinite(size) && size > 0) job.totalBytes = size;
         job.percent = size > 0 ? Math.min(99, Math.floor(job.bytes / size * 100)) : null;
       } catch {
+        record(line);
         // 跳过无法解析的日志行，复制结果以子进程退出状态为准。
       }
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       lines.close();
+      logBaiduTrace("command.result", { tool: "rclone", args: loggedArgs, exitCode: code, signal, spawnCode,
+        durationMs: Date.now() - started, stderr, outputTruncated });
       if (code === 0) done();
       else fail(new Error("Download failed"));
     });
   });
   // 复制成功后重新核算字节数。转存目录至少要落地一个文件，空目录不算下载成功。
   if (transfer) {
-    const { stdout } = await run(exe, ["size", "--json", output], { ...options, timeout: 60_000 });
+    const { stdout } = await runWebdav(["size", "--json", output], 60_000);
     const { count, bytes } = JSON.parse(stdout);
     if (!(count > 0)) throw new Error("No files were downloaded from the transfer directory");
     job.bytes = bytes;
@@ -439,14 +488,14 @@ async function downloadViaWebdav(job: Download, { transfer, deleteRemote, title,
     job.speed = 0;
     try {
       if (transfer) {
-        await run(exe, ["check", source, output, "--size-only"], { ...options, timeout: 5 * 60_000 });
+        await runWebdav(["check", source, output, "--size-only"], 5 * 60_000);
       } else {
         const local = await statLocal(output);
         if (!local.isFile() || !Number.isSafeInteger(stat.Size) || local.size !== stat.Size) {
           throw new Error("Local file size could not be verified");
         }
       }
-      await retryPostDownloadCleanup(() => deleteRemote(source, (args, timeout) => run(exe, args, { ...options, timeout })));
+      await retryPostDownloadCleanup(() => deleteRemote(source, runWebdav));
       job.deletion = "deleted";
     } catch (error) {
       job.deletion = "failed";

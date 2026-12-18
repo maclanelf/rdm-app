@@ -152,6 +152,21 @@ export function readBTFile(id: number) {
   }
 }
 
+/** 查询同名资源的解压信息，不读取其他字段。 */
+export function findResourceUnzipInfo(title: string) {
+  const db = openDatabase();
+  try {
+    return db.prepare(`
+      SELECT unzipPassword1, unzipPassword2, unzipPassword3, remark, AIUnzipRemark
+      FROM resource
+      WHERE title = ?
+      ORDER BY id DESC
+    `).all(title);
+  } finally {
+    db.close();
+  }
+}
+
 /** Finds exact title or share-link duplicates; access-code parameters do not identify a link. */
 export function findResourceDuplicates(title: string, panlink: string) {
   const db = openDatabase();

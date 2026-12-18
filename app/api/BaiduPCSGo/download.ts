@@ -4,7 +4,7 @@ import { extname, join, resolve } from "node:path";
 import { isWebdavPath, retryPostDownloadCleanup } from "../remote/capabilities";
 import type { Download } from "../rclone/queue";
 import { sanitizeResourceTitle } from "../resources/resource-input";
-import { BaiduToolError, downloadBaiduPath, getBaiduToolConfig } from "./config";
+import { BaiduToolError, downloadBaiduPath, getBaiduToolConfig, logBaiduTrace } from "./config";
 
 const sizeField = String.raw`(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)`;
 const progressLine = new RegExp(String.raw`^\[(\d+)\]\s*↓\s*${sizeField}\s*/\s*${sizeField}\s+${sizeField}\s*/\s*s\b`, "i");
@@ -109,6 +109,7 @@ export async function downloadNatively(job: Download, alias: string, title?: str
   }
 
   // Local success is independent of cleanup; the callback verifies the remote identity with BaiduPCS-Go.
+  logBaiduTrace("download.published", { bytes: job.bytes }); // BAIDUPCSGO_DIAG
   if (cleanup) {
     job.percent = 100;
     try {

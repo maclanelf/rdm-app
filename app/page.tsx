@@ -1,11 +1,48 @@
 "use client";
 
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import DownloadDrawer from "./views/downloads/drawer";
+import { formatBytes } from "./views/downloads/format-bytes";
 import { panTypes, parseResourceLink, resourceFieldLimits, sanitizeResourceTitle, withShareAccessCode } from "./api/resources/resource-input";
 
 const fieldClass = "resource-field min-h-11 w-full rounded-xl border px-3 py-2 text-base font-normal";
+
+function DownloadSpace() {
+  const [space, setSpace] = useState<{ drive: string | null; freeBytes: number | null }>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    async function refresh() {
+      try {
+        const response = await fetch("/api/download-space", { signal: controller.signal });
+        const data = await response.json();
+        if (!controller.signal.aborted) setSpace({ drive: data.drive, freeBytes: response.ok ? data.freeBytes : null });
+      } catch {
+        if (!controller.signal.aborted) setSpace({ drive: null, freeBytes: null });
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(refresh, 30_000);
+      }
+    }
+
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, []);
+
+  return (
+    <p className="text-sm text-(--muted)">
+      下载目录{space?.drive ? `（${space.drive}）` : ""}剩余空间：{" "}
+      <span className="font-medium tabular-nums">
+        {space === undefined ? "查询中…" : space.freeBytes === null ? "暂不可用" : formatBytes(space.freeBytes)}
+      </span>
+    </p>
+  );
+}
 
 function ClearableField({ name, label, required, value, onClear, children, hint }: {
   name: string;
@@ -232,7 +269,10 @@ export default function Home() {
     <main className="mx-auto w-full max-w-4xl px-5 py-8 sm:px-10 sm:py-14">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">添加资源</h1>
-        <Link href="/settings" className="queue-trigger">配置</Link>
+        <div className="flex flex-wrap items-center gap-3">
+          <DownloadSpace />
+          <Link href="/settings" className="queue-trigger">配置</Link>
+        </div>
       </header>
 
       <form onSubmit={submit} className="resource-form mt-6">

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { getQuarkPanToolConfig, quarkToolDeletes, runQuarkPanTool } from "../QuarkPanTool/config";
-import { baiduAlias, baiduToolDeletes, baiduTransferDirectory, BaiduToolError, deleteBaiduDirectory, getBaiduToolConfig, selectBaiduDirectory, transferBaiduShare } from "../BaiduPCSGo/config";
+import { baiduAlias, baiduToolDeletes, baiduTransferDirectory, BaiduToolError, deleteBaiduDirectory, getBaiduToolConfig, logBaiduTrace, selectBaiduDirectory, transferBaiduShare } from "../BaiduPCSGo/config";
 import { baiduShareFeature, isBaiduAccessCode, parseResourceLink, quarkShareFeature, withShareAccessCode } from "../resources/resource-input";
 
 export type ShareTransfer = {
@@ -19,10 +19,12 @@ export type RemoteDeletion = (source: string, runWebdav: RunWebdav) => Promise<v
 export async function retryPostDownloadCleanup(cleanup: () => Promise<void>) {
   for (const wait of [0, 1000, 2000, 3000]) {
     if (wait) await delay(wait);
+    logBaiduTrace("cleanup.attempt", { waitMs: wait }); // BAIDUPCSGO_DIAG
     try {
       await cleanup();
       return;
     } catch (error) {
+      logBaiduTrace("cleanup.attempt-failed", { waitMs: wait, code: error instanceof BaiduToolError ? error.code : "REMOTE_CLEANUP_FAILED" }); // BAIDUPCSGO_DIAG
       if (wait === 3000) throw error;
     }
   }
@@ -115,6 +117,7 @@ function prepareBaiduTransfer(input: string, transferDir?: string, accessCode?: 
 
   let transferredId = retry?.originalDirectoryId;
   const cleanup = async (clearEntireBin = false) => {
+    logBaiduTrace("cleanup.prepare", { directory, expectedId: transferredId ?? null, clearEntireBin }); // BAIDUPCSGO_DIAG
     if (!transferredId) throw new BaiduToolError("BAIDU_CLEANUP_DIRECTORY_ID_MISSING");
     await selectBaiduDirectory(config, "/dev");
     await deleteBaiduDirectory(config, directory, transferredId, clearEntireBin);

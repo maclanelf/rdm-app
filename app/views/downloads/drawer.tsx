@@ -3,29 +3,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { formatShareLinkForCopy, panTypes, parseResourceLink, resourceQueueSearchLimit, resourceQueueStatuses, type ResourceQueuePage, type ResourceQueueStatus } from "../../api/resources/resource-input";
 import type { listActiveDownloads } from "../../api/rclone/queue";
+import { formatBytes } from "./format-bytes";
 import styles from "./drawer.module.css";
 
 const queueDate = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
-const transferNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 
 function QueueTime({ value }: { value: string | null }) {
   if (!value) return "未记录";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "未记录" : <time dateTime={date.toISOString()}>{queueDate.format(date)}</time>;
-}
-
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-  let unit = 0;
-  while (bytes >= 1024 && unit < units.length - 1) {
-    bytes /= 1024;
-    unit++;
-  }
-  return `${transferNumber.format(bytes)} ${units[unit]}`;
 }
 
 const retryErrorMessages: Record<string, string> = {
@@ -139,11 +128,9 @@ function CleanupStatus({ resourceId, title, remoteDeleted, canRetry, clearsEntir
   </div>;
 }
 
-function CopyField({ label, value, copyValue = value, truncate = false }: {
-  label: string; value: string; copyValue?: string; truncate?: boolean;
-}) {
+function CopyButton({ label, value }: { label: string; value: string }) {
   const [feedback, setFeedback] = useState<{ value: string; copied: boolean }>();
-  const currentFeedback = feedback?.value === copyValue ? feedback : undefined;
+  const currentFeedback = feedback?.value === value ? feedback : undefined;
 
   useEffect(() => {
     if (!currentFeedback?.copied) return;
@@ -153,11 +140,11 @@ function CopyField({ label, value, copyValue = value, truncate = false }: {
 
   async function copy(button: HTMLButtonElement) {
     try {
-      await navigator.clipboard.writeText(copyValue);
+      await navigator.clipboard.writeText(value);
     } catch {
       // 局域网 HTTP 页面可能没有 Clipboard API；临时选区必须放在模态抽屉内。
       const field = document.createElement("textarea");
-      field.value = copyValue;
+      field.value = value;
       field.readOnly = true;
       field.style.cssText = "position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none";
       (button.closest("dialog") ?? document.body).append(field);
@@ -172,31 +159,46 @@ function CopyField({ label, value, copyValue = value, truncate = false }: {
         button.focus({ preventScroll: true });
       }
       if (!copied) {
-        setFeedback({ value: copyValue, copied: false });
+        setFeedback({ value, copied: false });
         return;
       }
     }
-    setFeedback({ value: copyValue, copied: true });
+    setFeedback({ value, copied: true });
   }
 
+  return <>
+    <button type="button" className={`${styles.retryButton} ${styles.copyButton}`}
+      aria-label={`复制${label}`} title={`复制${label}`} onClick={(event) => void copy(event.currentTarget)}>
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+        {currentFeedback?.copied
+          ? <path className={styles.copyCheck} pathLength="1" d="m5 12 4 4L19 6" />
+          : <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" /></>}
+      </svg>
+    </button>
+    <span role="status" className={currentFeedback?.copied === false ? styles.secondary : "sr-only"}>
+      {currentFeedback && (currentFeedback.copied ? "已复制" : "复制失败，请手动复制")}
+    </span>
+  </>;
+}
+
+function CopyField({ label, value, copyValue = value, truncate = false }: {
+  label: string; value: string; copyValue?: string; truncate?: boolean;
+}) {
   return <div>
     <dt>{label}</dt>
     <dd>
       <div className={styles.copyField}>
         <span className={truncate ? styles.truncatedLink : undefined} title={truncate ? value : undefined}>{value || "未提供"}</span>
-        {value && <button type="button" className={`${styles.retryButton} ${styles.copyButton}`}
-          aria-label={`复制${label}`} title={`复制${label}`} onClick={(event) => void copy(event.currentTarget)}>
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-            {currentFeedback?.copied
-              ? <path className={styles.copyCheck} pathLength="1" d="m5 12 4 4L19 6" />
-              : <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" /></>}
-          </svg>
-        </button>}
+        {value && <CopyButton label={label} value={copyValue} />}
       </div>
-      <span role="status" className={currentFeedback?.copied === false ? styles.secondary : "sr-only"}>
-        {currentFeedback && (currentFeedback.copied ? "已复制" : "复制失败，请手动复制")}
-      </span>
     </dd>
+  </div>;
+}
+
+function CopyableTitle({ value }: { value: string }) {
+  return <div className={styles.titleField}>
+    <p className={styles.title}>{value}</p>
+    {value && <CopyButton label="资源名称" value={value} />}
   </div>;
 }
 
@@ -432,7 +434,7 @@ function ResourceQueue({ status, panType, q, page, onPageChange, onTypesLoaded }
             {data.items.map((item) => (
               <li key={item.id} className={styles.row}>
                   <div className={styles.heading}>
-                  <p className={styles.title}>{item.title}</p>
+                  <CopyableTitle value={item.title} />
                   <DownloadStatus key={`${item.id}:${item.alias}:${item.status}:${item.updatetime}`}
                     retryId={item.status !== "下载中" ? item.id : undefined} title={item.title}
                     onAccepted={() => setRefreshVersion((version) => version + 1)}>
@@ -576,7 +578,7 @@ function ActiveDownloads({ panType, q }: { panType: string; q: string }) {
           const name = job.title || job.path;
           return <li key={job.id} className={styles.row}>
             <div className={styles.heading}>
-              <p className={styles.title}>{name}</p>
+              <CopyableTitle value={name} />
               <DownloadStatus retryId={taskFailed ? job.resourceId : undefined} title={name}>
                 <span className="queue-status" data-tone={taskFailed ? "idle" : "active"}>{stage}</span>
               </DownloadStatus>
